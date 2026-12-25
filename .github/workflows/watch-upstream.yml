@@ -1,0 +1,86 @@
+name: Upstream updates
+on:
+  schedule:
+    - cron: '17 0 * * *'  # 09:17 JST
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: upstream-updates
+  cancel-in-progress: false
+
+jobs:
+  check:
+    if: github.repository == 'iketetta/HonomiTV'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check commits missing from my-honomi
+        shell: python
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          import json, os, urllib.request
+
+          repo = os.environ['GITHUB_REPOSITORY']
+          base = 'my-honomi'
+          def api(path, data=None):
+              request = urllib.request.Request(
+                  f'https://api.github.com/repos/{repo}{path}',
+                  data=json.dumps(data).encode() if data else None,
+                  headers={'Authorization': 'Bearer ' + os.environ['GH_TOKEN'],
+                           'Accept': 'application/vnd.github+json', 'Content-Type': 'application/json'})
+              with urllib.request.urlopen(request, timeout=30) as response:
+                  return json.load(response)
+
+          def already_sent(marker):
+              page = 1
+              while True:
+                  batch = api(f'/issues?state=all&per_page=100&page={page}')
+                  if any(i['user']['login'] == 'github-actions[bot]' and
+                         marker in (i['body'] or '') for i in batch):
+                      return True
+                  if len(batch) < 100:
+                      return False
+                  page += 1
+
+          def check(owner, name, branch):
+              target = f'{owner}:{branch}'
+              result = api(f'/compare/{base}...{target}')
+              count = result['ahead_by']
+              print(f'{name} ({branch}): {count} 件が未反映')
+              if not count:
+                  return
+              commits = result['commits']
+              tip = commits[-1]['sha']
+              marker = f'<!-- upstream:{owner}:{branch}:{tip} -->'
+              if not api('')['has_issues']:
+                  raise RuntimeError('Settings → General → Features で Issues を有効にしてください')
+              if already_sent(marker):
+                  print('通知済み')
+                  return
+              def quoted(value):
+                  return '    ' + ' '.join(value.split())[:160]
+              lines = [marker, f"@iketetta {owner}/{name} の {branch} に未反映の更新があります。",
+                       '', f'[my-honomi との差分]({result["html_url"]})', '',
+                       '### 未反映コミット（直近10件まで）', '']
+              for c in reversed(commits[-10:]):
+                  lines.append(quoted(c['sha'][:8] + ' ' + c['commit']['message'].partition(chr(10))[0]))
+              lines += ['', '### 変更ファイル（先頭20件まで）', '']
+              lines += [quoted(f['filename']) for f in result.get('files', [])[:20]]
+              issue = api('/issues', {'title': f'[更新] {name} {branch} — 未反映 {count} 件 ({tip[:8]})',
+                                      'body': '\n'.join(lines)})
+              print(issue['html_url'])
+
+          errors = []
+          for source in [('tsukumijima', 'KonomiTV', 'master'), ('makeding', 'HonomiTV', 'h-dev')]:
+              try:
+                  check(*source)
+              except Exception as error:
+                  print(source[1], str(error))
+                  errors.append(source[1])
+          if errors:
+              raise RuntimeError('監視失敗: ' + ', '.join(errors))
