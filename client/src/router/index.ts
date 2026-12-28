@@ -163,11 +163,6 @@ const router = createRouter({
             component: () => import('@/views/WatchedHistory.vue'),
         },
         {
-            path: '/offline-videos/',
-            name: 'Offline Videos',
-            component: () => import('@/views/OfflineVideos.vue'),
-        },
-        {
             path: '/mypage/',
             name: 'MyPage',
             component: () => import('@/views/MyPage.vue'),
@@ -344,7 +339,12 @@ router.beforeResolve(async (to, from, next) => {
     const startViewTransition = document.startViewTransition?.bind(document);
     // キャプチャの画面内での絞り込み・時間軸・1枚表示の切り替えは、画面全体の演出を省く。
     const is_same_capture_page = to.path.startsWith('/captures/') && to.path === from.path;
-    if (startViewTransition && !is_same_capture_page &&
+    // 視聴画面の出入り (フル表示 <-> ミニプレイヤー) は映像のちらつきを防ぐため View Transition を使わない
+    const is_watch_route_path = (route: { name?: unknown; path: string }) =>
+        route.name === 'TV Watch' || route.name === 'Videos Watch' ||
+        route.path.startsWith('/tv/watch/') || route.path.startsWith('/videos/watch/');
+    const involves_watch_route = is_watch_route_path(to) || is_watch_route_path(from);
+    if (startViewTransition && !is_same_capture_page && !involves_watch_route &&
         !no_transition_routes.some((route) => to.path.startsWith(route) && from.path.startsWith(route))) {
         // 非同期ガードは next() を呼ぶ前に完了してはいけない。
         // 画面遷移の完了ではなく、View Transition が更新処理を開始するまで待つ。
@@ -357,22 +357,6 @@ router.beforeResolve(async (to, from, next) => {
     } else {
         next();
     }
-});
-
-// 録画番組の再生画面から「戻る」で、再生画面を開く直前に表示していた画面 (検索の絞り込み・ページ・並び順を含む) に戻れるよう、
-// 再生画面へ移るときに直前の画面の URL を保持する (Watch/Header.vue で参照する)
-// ページを再読み込みしたときや、URL を直接開いたときは、初期値の /videos/ に戻る
-export let video_watch_back_path = '/videos/';
-router.afterEach((to, from, failure) => {
-    // 遷移がキャンセルされたときも afterEach は呼ばれるため、実際に再生画面を表示したときだけ保持する
-    if (failure) return;
-    // 録画番組の再生画面へ移ったときだけ保持する
-    if (to.path.startsWith('/videos/watch') === false) return;
-    // ページの読み込み直後の最初の遷移は、直前の画面がないため初期値のままにする
-    if (from.matched.length === 0) return;
-    // シリーズの別の回など、再生画面から別の録画の再生画面へ移ったときは、最初に再生画面を開いた画面を保持し続ける
-    if (from.path.startsWith('/videos/watch')) return;
-    video_watch_back_path = from.fullPath;
 });
 
 export default router;

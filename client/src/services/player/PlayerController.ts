@@ -23,6 +23,7 @@ import LiveSessionPlaybackManager from '@/services/player/managers/LiveSessionPl
 import MediaSessionManager from '@/services/player/managers/MediaSessionManager';
 import RecordedCMSkipManager from '@/services/player/managers/RecordedCMSkipManager';
 import TLVDataBroadcastingManager from '@/services/player/managers/TLVDataBroadcastingManager';
+import playbackSession from '@/services/player/PlaybackSessionController';
 import {
     buildLiveOriginalMPEG2Quality,
     buildRecordedOriginalMPEG2Quality,
@@ -159,9 +160,46 @@ class PlayerController {
     // Screen Wake Lock API がサポートされていない場合やリクエストに失敗した場合は null になる
     private screen_wake_lock: WakeLockSentinel | null = null;
 
-    // RomSound の AudioContext と AudioBuffer のリスト
-    private readonly romsounds_context: AudioContext = new AudioContext();
-    private readonly romsounds_buffers: AudioBuffer[] = [];
+    // 共有の RomSound AudioContext と AudioBuffer (初回再生時のみ遅延生成して AudioContext リークと起動時の 14 連続 WAV 取得を防ぐ)
+    private static shared_romsounds_context: AudioContext | null = null;
+    private static shared_romsounds_buffers: AudioBuffer[] = [];
+    private static shared_romsounds_load_promise: Promise<void> | null = null;
+
+    private static async ensureRomSoundsLoaded(): Promise<{ context: AudioContext; buffers: AudioBuffer[] } | null> {
+        if (typeof AudioContext === 'undefined') {
+            return null;
+        }
+        if (PlayerController.shared_romsounds_context === null) {
+            PlayerController.shared_romsounds_context = new AudioContext();
+        }
+        const context = PlayerController.shared_romsounds_context;
+        if (PlayerController.shared_romsounds_load_promise === null) {
+            PlayerController.shared_romsounds_load_promise = (async () => {
+                const decoded = await Promise.all(
+                    Array.from({ length: 14 }, async (_, offset) => {
+                        const romsound_url = `/assets/romsounds/${(offset + 1).toString().padStart(2, '0')}.wav`;
+                        const romsound_response = await APIClient.get<ArrayBuffer>(romsound_url, {
+                            baseURL: '',
+                            responseType: 'arraybuffer',
+                        });
+                        if (romsound_response.type !== 'success') {
+                            return null;
+                        }
+                        try {
+                            return await context.decodeAudioData(romsound_response.data);
+                        } catch {
+                            return null;
+                        }
+                    }),
+                );
+                PlayerController.shared_romsounds_buffers = decoded.filter((buffer): buffer is AudioBuffer => buffer !== null);
+            })().catch(() => {
+                PlayerController.shared_romsounds_load_promise = null;
+            });
+        }
+        await PlayerController.shared_romsounds_load_promise;
+        return { context, buffers: PlayerController.shared_romsounds_buffers };
+    }
 
     // L字画面のクロップ設定で使うウォッチャーを保持する配列
     private lshaped_screen_crop_watchers: (() => void)[] = [];
@@ -227,22 +265,6 @@ class PlayerController {
                 this.quality_profile_type = 'Wi-Fi';
             }
         }
-
-        // 01 ~ 14 まですべての RomSound を読み込む
-        (async () => {
-            for (let index = 1; index <= 14; index++) {
-                // ArrayBuffer をデコードして AudioBuffer にし、すぐ呼び出せるように貯めておく
-                // ref: https://ics.media/entry/200427/
-                const romsound_url = `/assets/romsounds/${index.toString().padStart(2, '0')}.wav`;
-                const romsound_response = await APIClient.get<ArrayBuffer>(romsound_url, {
-                    baseURL: '',  // BaseURL を明示的にクライアントのルートに設定
-                    responseType: 'arraybuffer',
-                });
-                if (romsound_response.type === 'success') {
-                    this.romsounds_buffers.push(await this.romsounds_context.decodeAudioData(romsound_response.data));
-                }
-            }
-        })();
     }
 
 
@@ -320,6 +342,7 @@ class PlayerController {
         default_quality: string | null;
         playback_rate: number | null;
         seek_seconds: number | null;
+        is_url_playback_position?: boolean;
     } = {default_quality: null, playback_rate: null, seek_seconds: null}): Promise<void> {
         if (this.disposed) return;
         const generation = ++this.initialization_generation;
@@ -351,6 +374,7 @@ class PlayerController {
         default_quality: string | null;
         playback_rate: number | null;
         seek_seconds: number | null;
+        is_url_playback_position?: boolean;
     } = {
         default_quality: null,
         playback_rate: null,
@@ -381,6 +405,33 @@ class PlayerController {
             player_store.is_background_display = true;
             player_store.is_loading = true;
             player_store.is_video_buffering = true;
+        }
+
+        // 録画再生時は埋め込み字幕がない番組向けの同名 WebVTT 有無確認を、他初期化と並行して先行開始しておく
+        let webvtt_subtitle_probe_promise: Promise<string | undefined> | null = null;
+        if (this.playback_mode === 'Video' && player_store.is_offline_playback === false) {
+            const subtitle_path = `/videos/${player_store.recorded_program.id}/subtitles/webvtt`;
+            const abort_controller = new AbortController();
+            this.subtitle_discovery_abort_controller = abort_controller;
+            webvtt_subtitle_probe_promise = APIClient.request<void>({
+                method: 'HEAD',
+                url: subtitle_path,
+                signal: abort_controller.signal,
+                timeout: 1500,
+                validateStatus: (status) => status === 200 || status === 404,
+            }).then((response) => {
+                if (this.subtitle_discovery_abort_controller === abort_controller) {
+                    this.subtitle_discovery_abort_controller = null;
+                }
+                return response.type === 'success' && response.status === 200
+                    ? Utils.api_base_url + subtitle_path
+                    : undefined;
+            }).catch(() => {
+                if (this.subtitle_discovery_abort_controller === abort_controller) {
+                    this.subtitle_discovery_abort_controller = null;
+                }
+                return undefined;
+            });
         }
 
         // ブラウザが H.265 / HEVC の再生に対応しているとき、以下の条件で H.265 / HEVC で再生する:
@@ -473,17 +524,18 @@ class PlayerController {
         let seek_seconds = options.seek_seconds;
         let is_initial_video_playback_without_history = false;
         // URL で指定された再生位置から再生を始めるか (視聴履歴からの再開と区別し、続きからの通知を視聴履歴のときだけ出すため)
-        let is_url_playback_position = false;
+        let is_url_playback_position = options.is_url_playback_position === true;
         if (seek_seconds === null) {
             if (this.playback_mode === 'Video') {
                 const history = settings_store.settings.watched_history.find(
                     history => history.video_id === player_store.recorded_program.id
                 );
                 // URL で再生位置 (録画ファイルの先頭からの秒数) が指定されたときは、視聴履歴より優先してその位置から再生を開始する
-                // キャプチャの「この場面から再生」などから使う
-                const url_params = new URLSearchParams(window.location.search);
-                const playback_position = Number(url_params.get('playback_position'));
-                if (url_params.has('playback_position') && Number.isFinite(playback_position)) {
+                // キャプチャの「この場面から再生」などから使う (通常視聴ルート表示中のみフォールバック参照)
+                const is_video_watch_location = window.location.pathname.startsWith('/videos/watch/');
+                const url_params = is_video_watch_location ? new URLSearchParams(window.location.search) : null;
+                const playback_position = url_params !== null ? Number(url_params.get('playback_position')) : NaN;
+                if (url_params !== null && url_params.has('playback_position') && Number.isFinite(playback_position)) {
                     seek_seconds = Math.max(0, playback_position);
                     is_url_playback_position = true;
                     console.log(`\u001b[31m[PlayerController] Seeking to ${seek_seconds} seconds. (URL Playback Position)`);
@@ -585,27 +637,11 @@ class PlayerController {
             }
         })();
 
-        // 埋め込み字幕がない録画だけ、同名 WebVTT を DPlayer の標準字幕機能へ渡す。
-        // オフライン再生はサーバーへアクセスせず、字幕の描画・切り替えは DPlayer に任せる。
+        // 先行開始していた同名 WebVTT の確認結果を回収する
         let webvtt_subtitle_url: string | undefined;
-        if (this.playback_mode === 'Video' && player_store.is_offline_playback === false) {
-            const subtitle_path = `/videos/${player_store.recorded_program.id}/subtitles/webvtt`;
-            const abort_controller = new AbortController();
-            this.subtitle_discovery_abort_controller = abort_controller;
-            const response = await APIClient.request<void>({
-                method: 'HEAD',
-                url: subtitle_path,
-                signal: abort_controller.signal,
-                timeout: 5000,
-                validateStatus: (status) => status === 200 || status === 404,
-            });
-            if (this.subtitle_discovery_abort_controller === abort_controller) {
-                this.subtitle_discovery_abort_controller = null;
-            }
+        if (webvtt_subtitle_probe_promise !== null) {
+            webvtt_subtitle_url = await webvtt_subtitle_probe_promise;
             if (generation !== this.initialization_generation || this.disposed) return;
-            if (response.type === 'success' && response.status === 200) {
-                webvtt_subtitle_url = Utils.api_base_url + subtitle_path;
-            }
         }
 
         // DPlayer を初期化
@@ -1266,26 +1302,21 @@ class PlayerController {
                     PRACallback: async (index: number) => {
                         // 設定で文字スーパーが無効なら実行しない
                         if (is_show_superimpose === false) return;
-                        // index に応じた内蔵音を鳴らす
-                        // ref: https://ics.media/entry/200427/
-                        // ref: https://www.ipentec.com/document/javascript-web-audio-api-change-volume
-                        // 自動再生ポリシーに引っかかったなどで AudioContext が一時停止されている場合、一度 resume() する必要がある
-                        // resume() するまでに何らかのユーザーのジェスチャーが行われているはず…
-                        // なくても動くこともあるみたいだけど、念のため
-                        if (this.romsounds_context.state === 'suspended') {
-                            await this.romsounds_context.resume();
+                        const romsounds = await PlayerController.ensureRomSoundsLoaded();
+                        if (romsounds === null) return;
+                        const buffer = romsounds.buffers[index];
+                        if (buffer === undefined) return;
+                        // 自動再生ポリシーで一時停止している AudioContext を再開する
+                        if (romsounds.context.state === 'suspended') {
+                            await romsounds.context.resume();
                         }
-                        // index で指定された音声データを読み込み
-                        const buffer_source_node = this.romsounds_context.createBufferSource();
-                        buffer_source_node.buffer = this.romsounds_buffers[index];
-                        // GainNode につなげる
-                        const gain_node = this.romsounds_context.createGain();
+                        const buffer_source_node = romsounds.context.createBufferSource();
+                        buffer_source_node.buffer = buffer;
+                        const gain_node = romsounds.context.createGain();
                         buffer_source_node.connect(gain_node);
-                        // 出力につなげる
-                        gain_node.connect(this.romsounds_context.destination);
+                        gain_node.connect(romsounds.context.destination);
                         // 音量を元の wav の3倍にする (1倍だと結構小さめ)
                         gain_node.gain.value = 3;
-                        // 再生開始
                         buffer_source_node.start(0);
                     }
                 },
@@ -1398,11 +1429,14 @@ class PlayerController {
         if (is_saved_muted === true) {
             this.player.muted(true);
         }
+        player_store.is_video_muted = this.player.video.muted;
 
         // DPlayer 側で音量やミュート状態が変わったとき、次回起動時に使うミュート状態を保存する
         // スマホ向け UI ではミュートを解除する音量ボタンが表示されないため、PC 向け UI の状態だけを保存する
         this.player.on('volumechange', () => {
-            if (this.player === null || this.player.container.classList.contains('dplayer-mobile') === true) return;
+            if (this.player === null) return;
+            player_store.is_video_muted = this.player.video.muted;
+            if (this.player.container.classList.contains('dplayer-mobile') === true) return;
             if (this.is_live_startup_temporary_muted === true) return;
             localStorage.setItem('dplayer-is-muted', this.player.video.muted ? 'true' : 'false');
         });
@@ -1427,6 +1461,9 @@ class PlayerController {
 
         // DPlayer の設定パネルを無理やり拡張し、KonomiTV 独自の項目を追加する
         this.setupSettingPanelHandler();
+
+        // DPlayer のコントロールバー右下に YouTube スタイルのミニプレイヤー縮小ボタンを追加する
+        this.setupMiniPlayerButtonHandler();
 
         // L字画面のクロップ設定が変更されたときのイベントハンドラーを登録する
         this.setupLShapedScreenCropHandler();
@@ -2427,12 +2464,22 @@ class PlayerController {
 
         // ビデオ視聴時のみ実行する処理
         if (this.playback_mode === 'Video') {
+            const sync_video_duration = () => {
+                if (!this.player || !this.player.video) return;
+                if (Number.isFinite(this.player.video.duration) && this.player.video.duration > 0) {
+                    player_store.video_duration = this.player.video.duration;
+                }
+            };
+            this.player.on('loadedmetadata', sync_video_duration);
+            this.player.on('durationchange', sync_video_duration);
+            sync_video_duration();
 
             // 再生位置の変更（再生の進行状況）を Comment.vue にイベントとして通知する
             this.player.on('timeupdate', () => {
                 if (!this.player || !this.player.video) {
                     return;
                 }
+                sync_video_duration();
                 // テレビへの再生引き継ぎ (RemoteHandoff) が視聴画面の外から現在位置を読めるよう、随時 PlayerStore へも反映する
                 player_store.video_playback_position = this.player.video.currentTime;
                 player_store.event_emitter.emit('PlaybackPositionChanged', {
@@ -2535,6 +2582,10 @@ class PlayerController {
             if (this.player.fullScreen.isFullScreen()) {
                 this.player.fullScreen.cancel();
                 return;
+            }
+            // ミニプレイヤー表示中にフルスクリーンを要求された場合は、先に通常視聴へ展開する
+            if (player_store.is_mini) {
+                player_store.presentation = 'expanded';
             }
             // フルスクリーンをリクエスト
             // Safari は webkit のベンダープレフィックスが必要
@@ -2730,6 +2781,37 @@ class PlayerController {
     }
 
 
+    /**
+     * DPlayer のコントロールバー右下にミニプレイヤー縮小ボタンを追加する
+     */
+    private setupMiniPlayerButtonHandler(): void {
+        assert(this.player !== null);
+        const existing_button = this.player.container.querySelector('.dplayer-miniplayer-icon');
+        if (existing_button !== null) {
+            existing_button.remove();
+        }
+        const anchor = this.player.container.querySelector('.dplayer-pip-icon') ??
+            this.player.container.querySelector('.dplayer-full-icon');
+        if (anchor === null) return;
+
+        anchor.insertAdjacentHTML('beforebegin', `
+            <button type="button" class="dplayer-icon dplayer-miniplayer-icon" aria-label="ミニプレイヤー (I)"
+                data-balloon-nofocus="" data-balloon-pos="up">
+                <span class="dplayer-icon-content">
+                    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
+                        <path d="M21 3H3c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h18c1.1 0 2-.9 2-2V5c0-1.1-.9-2-2-2zm0 16H3V5h18v14zm-10-7h9v6h-9z"/>
+                    </svg>
+                </span>
+            </button>
+        `);
+        const miniplayer_button = this.player.container.querySelector<HTMLButtonElement>('.dplayer-miniplayer-icon');
+        miniplayer_button?.addEventListener('click', (event) => {
+            event.stopPropagation();
+            void playbackSession.minimizeAndNavigate();
+        });
+    }
+
+
     /*
      * L字画面のクロップ設定に応じて映像のクロップを変更する
      */
@@ -2887,8 +2969,9 @@ class PlayerController {
 
             // コメント描画領域の高さがしきい値より小さい場合、コメント描画領域のアスペクト比を狭める
             // しきい値はデバイスの画面サイズや向きによって異なる
-            // スマホ縦画面ではコメント描画領域を狭める必要がある上部のヘッダーがないため、しきい値を 0 にする
-            const threshold = Utils.isSmartphoneVertical() ? 0 : Utils.isSmartphoneHorizontal() ? 50 : 66;
+            // ミニプレイヤーやスマホ縦画面ではコメント描画領域を狭める必要がある上部のヘッダーがないため、しきい値を 0 にする
+            const player_store = usePlayerStore();
+            const threshold = (player_store.is_mini || Utils.isSmartphoneVertical()) ? 0 : Utils.isSmartphoneHorizontal() ? 50 : 66;
             if (letter_box_height < threshold) {
 
                 // コメント描画領域に必要な上下マージン
@@ -3321,6 +3404,58 @@ class PlayerController {
         }
 
         return false;
+    }
+
+
+    /**
+     * ミニプレイヤー UI など外部から再生/一時停止を切り替える
+     */
+    public togglePlayPause(): void {
+        if (this.player === null) return;
+        this.player.toggle();
+    }
+
+
+    /**
+     * ミニプレイヤー UI など外部からミュートを切り替える
+     */
+    public toggleMute(): void {
+        if (this.player === null || !this.player.video) return;
+        if (this.player.container.classList.contains('dplayer-mobile')) {
+            this.player.video.muted = !this.player.video.muted;
+        } else {
+            this.player.muted(!this.player.video.muted);
+        }
+        usePlayerStore().is_video_muted = this.player.video.muted;
+    }
+
+
+    /**
+     * ミニプレイヤー UI など外部から相対秒数シークを行う (ビデオ視聴用)
+     */
+    public seekRelative(delta_seconds: number): void {
+        if (this.player === null || !this.player.video || this.playback_mode !== 'Video') return;
+        const duration = Number.isFinite(this.player.video.duration) ? this.player.video.duration : Infinity;
+        const target_time = Math.min(Math.max(0, this.player.video.currentTime + delta_seconds), duration);
+        this.player.seek(target_time);
+    }
+
+
+    /**
+     * ミニプレイヤー UI など外部からライブストリームを同期する
+     */
+    public syncLive(): void {
+        if (this.player === null || this.playback_mode !== 'Live') return;
+        this.player.sync();
+    }
+
+
+    /**
+     * ミニプレイヤー化時などに DPlayer の設定パネルを閉じる
+     */
+    public hideSettingPanel(): void {
+        if (this.player === null) return;
+        this.player.setting.hide();
     }
 
 

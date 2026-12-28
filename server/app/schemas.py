@@ -613,6 +613,10 @@ class RemoteCommandSetCMSkipMode(BaseModel):
 class RemoteCommandVolume(BaseModel):
     type: Literal['VolumeUp', 'VolumeDown', 'VolumeMute']
 
+class RemoteCommandSetVolume(BaseModel):
+    type: Literal['SetVolume']
+    volume: Annotated[int, Field(ge=0, le=100)]
+
 
 # テレビ側へ一時的な N〇K 除外の実行を依頼する。
 # 有効期間は製品契約で 30 分に固定されているため、ブラウザから任意の秒数を渡せないよう Literal で制約する。
@@ -639,6 +643,23 @@ class RemoteCommandCyclePlaybackSpeed(BaseModel):
 class RemoteCommandToggleKaraoke(BaseModel):
     type: Literal['ToggleKaraoke']
 
+class RemoteCommandToggleLCrop(BaseModel):
+    type: Literal['ToggleLCrop']
+
+class RemoteCommandTakeCapture(BaseModel):
+    type: Literal['TakeCapture']
+
+class RemoteCommandToggleComment(BaseModel):
+    type: Literal['ToggleComment']
+
+class RemoteCommandToggleScreenOff(BaseModel):
+    type: Literal['ToggleScreenOff']
+
+class RemoteCommandSetSleepTimer(BaseModel):
+    type: Literal['SetSleepTimer']
+    mode: Literal['Off', 'Minutes', 'EndOfProgram']
+    minutes: Annotated[int, Field(ge=1, le=360)] | None = None
+
 class RemoteCommandDataBroadcastKey(BaseModel):
     type: Literal['DataBroadcastKey']
     key: Literal['data', 'red', 'green', 'yellow', 'blue', 'up', 'down', 'left', 'right', 'enter', 'back']
@@ -646,10 +667,11 @@ class RemoteCommandDataBroadcastKey(BaseModel):
 RemoteCommand = Annotated[
     RemoteCommandOpenLive | RemoteCommandOpenRecording | RemoteCommandPlayback | RemoteCommandTrackSkip |
     RemoteCommandSeekRelative | RemoteCommandSeekTo | RemoteCommandSkipChapter | RemoteCommandSkipCM |
-    RemoteCommandSetCMSkipMode | RemoteCommandVolume | RemoteCommandEnableTemporaryNHKHide | RemoteCommandSelectSource |
+    RemoteCommandSetCMSkipMode | RemoteCommandVolume | RemoteCommandSetVolume | RemoteCommandEnableTemporaryNHKHide | RemoteCommandSelectSource |
     RemoteCommandCycleAudioTrack | RemoteCommandToggleSubtitle | RemoteCommandCycleSubtitleLanguage |
     RemoteCommandSetPlaybackSpeed | RemoteCommandCyclePlaybackSpeed | RemoteCommandToggleKaraoke |
-    RemoteCommandDataBroadcastKey,
+    RemoteCommandToggleLCrop | RemoteCommandTakeCapture | RemoteCommandToggleComment |
+    RemoteCommandToggleScreenOff | RemoteCommandSetSleepTimer | RemoteCommandDataBroadcastKey,
     Field(discriminator='type'),
 ]
 

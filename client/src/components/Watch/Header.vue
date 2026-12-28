@@ -1,8 +1,14 @@
 <template>
     <header class="watch-header" :class="{'watch-header--video': playback_mode === 'Video'}">
-        <router-link class="watch-header__back-icon" v-ripple :to="back_path">
-            <Icon icon="fluent:chevron-left-12-filled" width="21px" />
-        </router-link>
+        <button
+            type="button"
+            class="watch-header__back-icon"
+            v-ripple
+            aria-label="ミニプレイヤーに縮小"
+            @click.stop="minimizeToMiniPlayer"
+        >
+            <Icon icon="fluent:chevron-down-20-filled" width="22px" />
+        </button>
         <div class="watch-header__broadcaster" v-if="playback_mode === 'Live'">
             <div class="ch-sprite" :class="{'channel-logo--iptv': channelsStore.channel.current.type === 'IPTV'}" :chid="channelsStore.channel.current.id">
                 <img loading="lazy" :src="`${Utils.api_base_url}/channels/${channelsStore.channel.current.id}/logo`">
@@ -16,6 +22,16 @@
             {{ProgramUtils.getProgramTime(playback_mode === 'Live' ? channelsStore.channel.current.program_present : playerStore.recorded_program, true)}}
         </span>
         <v-spacer></v-spacer>
+        <button
+            type="button"
+            v-ripple
+            class="watch-header__minimize"
+            v-ftooltip.bottom="'ミニプレイヤーに縮小 (I)'"
+            aria-label="ミニプレイヤーに縮小"
+            @click.stop="minimizeToMiniPlayer"
+        >
+            <Icon icon="fluent:chevron-down-20-filled" width="21px" />
+        </button>
         <RemoteDeviceActivator class="watch-header__cast" />
         <span class="watch-header__now">
             <Icon v-if="is_showing_original_broadcast_time" class="watch-header__timeshift-icon" icon="fluent:history-16-regular" width="16px" />
@@ -31,7 +47,7 @@ import { defineComponent, PropType } from 'vue';
 import type { Dayjs } from 'dayjs';
 
 import RemoteDeviceActivator from '@/components/RemoteDeviceActivator.vue';
-import { video_watch_back_path } from '@/router';
+import playbackSession from '@/services/player/PlaybackSessionController';
 import useChannelsStore from '@/stores/ChannelsStore';
 import usePlayerStore from '@/stores/PlayerStore';
 import useSettingsStore from '@/stores/SettingsStore';
@@ -63,18 +79,13 @@ export default defineComponent({
 
             // setTimeout の ID (beforeUnmount でクリアするために保持)
             update_time_timer_id: 0 as ReturnType<typeof setTimeout> | number,
+
+            // PlaybackPositionChanged リスナー参照 (解除用)
+            playback_position_handler: null as ((event: { playback_position: number }) => void) | null,
         };
     },
     computed: {
         ...mapStores(useChannelsStore, usePlayerStore, useSettingsStore),
-
-        // 「戻る」の行き先: 録画再生時は再生画面を開く直前に表示していた画面 (一覧の絞り込み・ページを維持) に戻る
-        back_path(): string {
-            if (this.playback_mode === 'Live') {
-                return '/tv/';
-            }
-            return video_watch_back_path;
-        },
 
         // 元の放送時刻を表示すべきかどうか
         // 録画再生時かつ設定がオンの場合に true
@@ -121,6 +132,9 @@ export default defineComponent({
                 this.updateTime();
             }, this.updateTimeCore());
         },
+        minimizeToMiniPlayer() {
+            void playbackSession.minimizeAndNavigate();
+        },
     },
     created() {
         // 初期表示の時刻を設定
@@ -130,16 +144,21 @@ export default defineComponent({
         }, 1000);
 
         // 録画再生時: 再生位置が変更されたときに playback_position を更新
-        this.playerStore.event_emitter.on('PlaybackPositionChanged', (event) => {
+        this.playback_position_handler = (event) => {
             this.playback_position = event.playback_position;
             // シーク時は即座に表示を更新
             if (this.is_showing_original_broadcast_time === true) {
                 this.time = this.formatTime(this.getOriginalBroadcastTime());
             }
-        });
+        };
+        this.playerStore.event_emitter.on('PlaybackPositionChanged', this.playback_position_handler);
     },
     beforeUnmount() {
         clearTimeout(this.update_time_timer_id);
+        if (this.playback_position_handler !== null) {
+            this.playerStore.event_emitter.off('PlaybackPositionChanged', this.playback_position_handler);
+            this.playback_position_handler = null;
+        }
     },
 });
 
@@ -192,6 +211,10 @@ export default defineComponent({
 
     .watch-header__back-icon {
         display: none;
+        border: none;
+        background: transparent;
+        cursor: pointer;
+        touch-action: manipulation;
         @include tablet-vertical {
             display: flex;
             position: relative !important;
@@ -324,6 +347,42 @@ export default defineComponent({
             flex-shrink: 0;
             margin-right: 4px;
             opacity: 0.8;
+        }
+    }
+
+    // ミニプレイヤーへ縮小するボタン
+    .watch-header__minimize {
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        flex-shrink: 0;
+        width: 40px;
+        height: 40px;
+        margin-right: 4px;
+        border: none;
+        border-radius: 50%;
+        background: transparent;
+        color: rgb(var(--v-theme-text));
+        cursor: pointer;
+        transition: background-color 0.15s ease;
+
+        &:hover {
+            background: rgba(255, 255, 255, 0.12);
+        }
+
+        // モバイル・タブレット縦画面では左端の折りたたみボタンを使うため、右側の重複ボタンを隠す
+        @include tablet-vertical {
+            display: none;
+        }
+        @include smartphone-horizontal {
+            display: none;
+        }
+        @include smartphone-vertical {
+            display: none;
+        }
+        // Document Picture-in-Picture ウインドウでは非表示
+        @media all and (display-mode: picture-in-picture) {
+            display: none;
         }
     }
 

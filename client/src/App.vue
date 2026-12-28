@@ -5,6 +5,7 @@
         <router-view v-slot="{ Component }">
             <component :is="Component" />
         </router-view>
+        <WatchShell />
         <RemoteDeviceDialog />
         <Snackbars />
     </v-app>
@@ -13,6 +14,7 @@
 
 import RemoteDeviceDialog from '@/components/RemoteDeviceDialog.vue';
 import Snackbars from '@/components/Snackbars.vue';
+import WatchShell from '@/components/Watch/WatchShell.vue';
 
 </script>
 <style lang="scss">
@@ -65,6 +67,10 @@ a, a:link, a:visited, a:hover, a:active {
 ::view-transition-new(root) {
     animation-duration: 0.25s;  // 0.25 秒クロスフェード
 }
+::view-transition-old(watch-mini-player),
+::view-transition-new(watch-mini-player) {
+    animation: none;
+}
 
 // 全体のスタイル
 html {
@@ -76,9 +82,13 @@ html {
     // もっと早くに知りたかった…
     // ref: https://ics.media/entry/230206/
     scrollbar-gutter: stable;
-    &:has(.watch-container), &:has(.timetable-container) {
-        // 視聴画面・番組表では全体のスクロールバーが不要なため、スクロールバー分の領域を確保しない
+    &:has(.watch-container--expanded), &:has(.timetable-container) {
+        // フル視聴画面・番組表では全体のスクロールバーが不要なため、スクロールバー分の領域を確保しない
         scrollbar-gutter: auto;
+    }
+    &:has(.watch-container--expanded) {
+        // フル視聴画面が常駐シェルとして前面に重なる間、背後のページの縦スクロールを抑止する
+        overflow: hidden !important;
     }
     @media all and (display-mode: picture-in-picture) {
         // Document Picture-in-Picture モードでは全体のスクロールバーが不要なため、スクロールバー分の領域を確保しない
@@ -179,6 +189,35 @@ body header + main {
     @include smartphone-vertical {
         padding-top: 0px !important;
         padding-bottom: calc(env(safe-area-inset-bottom) + 56px) !important;
+    }
+}
+:root {
+    --mobile-floating-player-clearance: 0px;
+}
+@include smartphone-vertical {
+    html:has(.cast-mini-player) {
+        // bottom 余白 10px + Cast ミニカード高さ (~96px) + 間隔 12px
+        --mobile-floating-player-clearance: 118px;
+    }
+    html:has(.watch-container--mini):not(:has(.watch-shell-container--hidden-for-pip)) {
+        // bottom 余白 10px + 16:9 映像 + MiniPlayerInfoBar (Live: ~60px) + 間隔 12px
+        --mobile-floating-player-clearance: calc(10px + min(100vw - 20px, 420px) * 9 / 16 + 60px + 12px);
+    }
+    html:has(.watch-container--mini.watch-container--video):not(:has(.watch-shell-container--hidden-for-pip)) {
+        // Video モードではサブタイトル行があるため MiniPlayerInfoBar がやや高い (~76px)
+        --mobile-floating-player-clearance: calc(10px + min(100vw - 20px, 420px) * 9 / 16 + 76px + 12px);
+    }
+}
+html:has(.watch-container--mini):not(:has(.watch-shell-container--hidden-for-pip)) body header + main {
+    @include smartphone-vertical {
+        // スマホ縦画面のフローティング 16:9 ミニプレイヤーカード分の余白を追加して、一覧最下部が隠れないようにする
+        padding-bottom: calc(env(safe-area-inset-bottom) + 56px + 290px) !important;
+    }
+}
+html:has(.cast-mini-player) body header + main {
+    @include smartphone-vertical {
+        // スマホ縦画面のフローティング Cast ミニカード分の余白を追加する
+        padding-bottom: calc(env(safe-area-inset-bottom) + 56px + 124px) !important;
     }
 }
 

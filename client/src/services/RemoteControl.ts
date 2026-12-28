@@ -27,6 +27,8 @@ export interface IRemoteSubtitleLanguage {
     display_name: string;
 }
 
+export type RemoteSleepTimerMode = 'Off' | 'Minutes' | 'EndOfProgram';
+
 export type RemoteCommand =
     | {type: 'SelectSource'; source_id: string;}
     | {type: 'OpenLive'; display_channel_id: string;}
@@ -39,15 +41,22 @@ export type RemoteCommand =
     | {type: 'SetCMSkipMode'; mode: RemoteCMSkipMode;}
     | {type: 'EnableTemporaryNHKHide'; duration_seconds: 1800;}
     | {type: 'VolumeUp' | 'VolumeDown' | 'VolumeMute';}
+    | {type: 'SetVolume'; volume: number;}
     | {type: 'CycleAudioTrack';}
     | {type: 'ToggleSubtitle';}
     | {type: 'CycleSubtitleLanguage';}
     | {type: 'SetPlaybackSpeed'; speed: number;}
     | {type: 'CyclePlaybackSpeed';}
     | {type: 'ToggleKaraoke';}
+    | {type: 'ToggleLCrop';}
+    | {type: 'TakeCapture';}
+    | {type: 'ToggleComment';}
+    | {type: 'ToggleScreenOff';}
+    | {type: 'SetSleepTimer'; mode: RemoteSleepTimerMode; minutes?: number;}
     | {type: 'DataBroadcastKey'; key: RemoteDataBroadcastKey;};
 
 export type RemoteCMSkipMode = 'Off' | 'Manual' | 'Auto';
+export type RemoteVolumeControlMode = 'VolumeKeys' | 'Direct';
 
 /** 受信側 (Komorebi) が CM 判定から導いたチャプター区間。CM 区間は is_cm で区別される */
 export interface IRemoteChapter {
@@ -79,6 +88,9 @@ export interface IRemotePlaybackState {
     has_previous?: boolean;
     has_next?: boolean;
     can_adjust_volume?: boolean;
+    volume_control_mode?: RemoteVolumeControlMode;
+    volume_level?: number;
+    is_muted?: boolean;
     position_seconds?: number;
     duration_seconds?: number;
     // 再生位置をブラウザ側で補間するために使う。受信側の State 送信は 5 秒周期なので、この値がないと進捗バーがカクつく
@@ -97,6 +109,11 @@ export interface IRemotePlaybackState {
     subtitle_languages?: IRemoteSubtitleLanguage[];
     can_change_speed?: boolean;
     is_karaoke_enabled?: boolean;
+    is_l_crop_enabled?: boolean;
+    is_comment_enabled?: boolean;
+    is_screen_off?: boolean;
+    sleep_timer_mode?: RemoteSleepTimerMode;
+    sleep_timer_remaining_seconds?: number | null;
     is_data_broadcasting_available?: boolean;
     is_data_broadcasting_active?: boolean;
     supports_nhk_exclusion: boolean;

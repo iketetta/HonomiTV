@@ -18,6 +18,7 @@ from app.routers.RemoteControlRouter import (
     RemoteCommandAPI,
     RemoteDeviceConnection,
     RequestRemoteDeviceStates,
+    SendToRemoteDevice,
     router,
 )
 from app.routers.UsersRouter import GenerateAccessToken
@@ -287,6 +288,33 @@ class RemoteControlRouterAsyncTest(unittest.IsolatedAsyncioTestCase):
             'command': {'type': 'VolumeUp'},
         })
 
+    async def test_set_volume_command_is_validated_and_forwarded(self) -> None:
+        """0〜100 の直接音量指定コマンドを検証してテレビへ転送する。"""
+
+        remote_command_adapter = TypeAdapter(schemas.RemoteCommand)
+        with self.assertRaises(ValidationError):
+            remote_command_adapter.validate_python({'type': 'SetVolume', 'volume': -1})
+        with self.assertRaises(ValidationError):
+            remote_command_adapter.validate_python({'type': 'SetVolume', 'volume': 101})
+
+        websocket = AsyncMock()
+        REMOTE_DEVICE_CONNECTIONS[(1, 'living-room')] = RemoteDeviceConnection(
+            device_id='living-room',
+            device_name='リビング',
+            user_id=1,
+            websocket=websocket,
+        )
+        command = remote_command_adapter.validate_python({'type': 'SetVolume', 'volume': 65})
+
+        with patch('app.routers.RemoteControlRouter.RemoteVisitor', AsyncMock(return_value=(1, False))):
+            response = await RemoteCommandAPI(command, MagicMock(), 'living-room')
+
+        websocket.send_json.assert_awaited_once_with({
+            'type': 'Command',
+            'command_id': response.command_id,
+            'command': {'type': 'SetVolume', 'volume': 65},
+        })
+
     async def test_temporary_nhk_exclusion_command_is_forwarded_with_literal_duration(self) -> None:
         """ジェスチャー起点の一時除外も既存の認証済み WebSocket で転送する。"""
 
@@ -376,3 +404,52 @@ class RemoteControlRouterAsyncTest(unittest.IsolatedAsyncioTestCase):
             })
         finally:
             REMOTE_DEVICE_CONNECTIONS.clear()
+
+    async def test_concurrent_sends_to_same_remote_device_are_serialized(self) -> None:
+        """状態再送・アートワーク要求・コマンド転送が同じ受信機 WebSocket へ並行送信しても重ならない。"""
+
+        in_flight = 0
+        max_in_flight = 0
+        first_entered = asyncio.Event()
+        release_first = asyncio.Event()
+        sent_types: list[str] = []
+
+        async def SerializedSend(payload: dict[str, object]) -> None:
+            nonlocal in_flight, max_in_flight
+            in_flight += 1
+            max_in_flight = max(max_in_flight, in_flight)
+            try:
+                msg_type = str(payload.get('type'))
+                sent_types.append(msg_type)
+                if msg_type == 'RequestArtwork':
+                    first_entered.set()
+                    await release_first.wait()
+            finally:
+                in_flight -= 1
+
+        websocket = AsyncMock()
+        websocket.send_json.side_effect = SerializedSend
+        connection = RemoteDeviceConnection(
+            device_id='living-room',
+            device_name='リビング',
+            user_id=1,
+            websocket=websocket,
+        )
+        REMOTE_DEVICE_CONNECTIONS[(1, 'living-room')] = connection
+
+        artwork_task = asyncio.create_task(
+            SendToRemoteDevice(connection, {'type': 'RequestArtwork', 'artwork_hash': 'hash-1'})
+        )
+        await first_entered.wait()
+
+        command = TypeAdapter(schemas.RemoteCommand).validate_python({'type': 'OpenLive', 'display_channel_id': 'gr011'})
+        with patch('app.routers.RemoteControlRouter.RemoteVisitor', AsyncMock(return_value=(1, False))):
+            command_task = asyncio.create_task(RemoteCommandAPI(command, MagicMock(), 'living-room'))
+            await asyncio.sleep(0.01)
+            self.assertEqual(in_flight, 1)
+            self.assertEqual(sent_types, ['RequestArtwork'])
+            release_first.set()
+            await asyncio.gather(artwork_task, command_task)
+
+        self.assertEqual(max_in_flight, 1)
+        self.assertEqual(sent_types, ['RequestArtwork', 'Command'])
