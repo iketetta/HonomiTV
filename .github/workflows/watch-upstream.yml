@@ -3,84 +3,210 @@ on:
   schedule:
     - cron: '1 15 * * *'  # 00:01 JST
   workflow_dispatch:
+    inputs:
+      dry_run:
+        description: '検証と ZIP 保存のみ（マージ・Issue 作成なし）'
+        type: boolean
+        default: true
+  push:
+    branches: [h-dev]
+    paths: [.github/workflows/watch-upstream.yml]
 
-permissions:
-  contents: read
-  issues: write
-
+permissions: {}
 concurrency:
   group: upstream-updates
   cancel-in-progress: false
 
 jobs:
-  check:
-    if: github.repository == 'iketetta/HonomiTV'
-    runs-on: ubuntu-latest
+  verify:
+    if: github.repository == 'iketetta/HonomiTV' && github.ref == 'refs/heads/h-dev'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    outputs:
+      base: ${{ steps.merge.outputs.base }}
+      honomi: ${{ steps.merge.outputs.honomi }}
+      konomi: ${{ steps.merge.outputs.konomi }}
+      counts: ${{ steps.merge.outputs.counts }}
+      tree: ${{ steps.merge.outputs.tree }}
+      changed: ${{ steps.merge.outputs.changed }}
+      stage: ${{ steps.merge.outputs.stage }}
+      zip: ${{ steps.zip.outputs.artifact-url }}
+    steps:
+      - &merge
+        id: merge
+        name: Merge public upstreams locally
+        shell: bash
+        run: |
+          set -euo pipefail
+          git init -q
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          fetch_tip() {
+            git fetch --quiet --no-tags "https://github.com/$1.git" "refs/heads/$2"
+            git rev-parse FETCH_HEAD
+          }
+          base=$(fetch_tip iketetta/HonomiTV my-honomi)
+          honomi=$(fetch_tip makeding/HonomiTV h-dev)
+          konomi=$(fetch_tip tsukumijima/KonomiTV master)
+          h=$(git rev-list --count "$base..$honomi")
+          k=$(git rev-list --count "$base..$konomi")
+          echo "HonomiTV: $h / KonomiTV: $k" | tee -a "$GITHUB_STEP_SUMMARY"
+          printf 'base=%s\nhonomi=%s\nkonomi=%s\ncounts=HonomiTV %s 件・KonomiTV %s 件\n' \
+            "$base" "$honomi" "$konomi" "$h" "$k" >> "$GITHUB_OUTPUT"
+          if (( h + k > 0 )); then echo 'changed=true' >> "$GITHUB_OUTPUT"; fi
+          current=$base
+          for tip in "$honomi" "$konomi"; do
+            if git merge-base --is-ancestor "$tip" "$current"; then continue; fi
+            if [[ "$tip" == "$honomi" ]]; then source=makeding/HonomiTV:h-dev; else source=tsukumijima/KonomiTV:master; fi
+            if ! git merge-tree --write-tree --name-only "$current" "$tip" > "$RUNNER_TEMP/merge-result"; then
+              echo "stage=マージ不可 ($source)" >> "$GITHUB_OUTPUT"
+              cat "$RUNNER_TEMP/merge-result"
+              exit 1
+            fi
+            tree=$(head -n1 "$RUNNER_TEMP/merge-result")
+            current=$(git commit-tree "$tree" -p "$current" -p "$tip" -m "Merge $source ($tip) into my-honomi")
+          done
+          if ! git diff --quiet "$base" "$current" -- .github/workflows; then
+            echo 'stage=Actions 設定の変更あり・手動確認が必要' >> "$GITHUB_OUTPUT"
+            git diff --name-only "$base" "$current" -- .github/workflows
+            exit 1
+          fi
+          git update-ref refs/heads/candidate "$current"
+          echo "tree=$(git rev-parse "$current^{tree}")" >> "$GITHUB_OUTPUT"
+      - name: No updates
+        if: steps.merge.outputs.changed != 'true' && github.event_name == 'schedule'
+        run: echo '未反映の更新なし'
+      - name: Export candidate
+        if: &test_candidate steps.merge.outputs.changed == 'true' || github.event_name != 'schedule'
+        run: git checkout --quiet --detach candidate
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        if: *test_candidate
+        with:
+          node-version: '22'
+          package-manager-cache: false
+      - name: Client build and regression tests
+        if: *test_candidate
+        working-directory: client
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm install --prefix "$RUNNER_TEMP/tools" yarn@1.22.22 --no-audit --no-fund
+          export PATH="$RUNNER_TEMP/tools/node_modules/.bin:$PATH"
+          yarn install --frozen-lockfile --non-interactive
+          yarn logo
+          yarn build
+          test -s dist/index.html
+          test -s dist/sw.js
+          tests=(src/services/{Channels,Programs,OfflineVideoStorage,RemoteHandoff,SettingsPlayback}.test.ts
+                 src/services/player/{PlaybackSessionController,LivePlaybackSession,PlayerBackendPolicy}.test.ts
+                 src/services/player/managers/{LiveSessionPlaybackManager,LiveHistoryManager,RecordedCMSkipManager}.test.ts
+                 src/stores/{ChannelsStore,TimeTableStore}.test.ts src/router/remotePlayback.test.ts)
+          for file in "${tests[@]}"; do test -s "$file"; done
+          yarn test --maxWorkers=2 --minWorkers=1 "${tests[@]}"
+      - name: Server dependency check and regression tests
+        if: *test_candidate
+        working-directory: server
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/uv-cli"
+          "$RUNNER_TEMP/uv-cli/bin/pip" install uv==0.14.0
+          export PATH="$RUNNER_TEMP/uv-cli/bin:$PATH"
+          uv sync --locked --python 3.13
+          uv run --no-sync python -m compileall -q app
+          uv run --no-sync pytest -q tests/test_{stream_encoding_options,recording_thumbnail_generator,video_encoding_cancellation,video_source_timeline,video_stream_empty_segment_fallback,live_stream,live_watched_history,remote_control_router,epgstation_common_api}.py
+      - name: Save verified client
+        if: *test_candidate
+        id: zip
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: HonomiTV-client-${{ github.run_id }}-${{ github.run_attempt }}
+          path: client/dist/
+          if-no-files-found: error
+          retention-days: 14
+
+  publish:
+    needs: verify
+    if: needs.verify.outputs.changed == 'true' && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && !inputs.dry_run))
+    permissions:
+      contents: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      commit: ${{ steps.publish.outputs.commit }}
+    steps:
+      - *merge
+      - name: Push only the verified tree with unchanged branch tips
+        id: publish
+        shell: bash
+        env:
+          EXPECTED: ${{ toJSON(needs.verify.outputs) }}
+          ACTUAL: ${{ toJSON(steps.merge.outputs) }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          for key in base honomi konomi tree; do
+            old=$(jq -er --arg key "$key" '.[$key]' <<< "$EXPECTED")
+            new=$(jq -er --arg key "$key" '.[$key]' <<< "$ACTUAL")
+            [[ "$old" =~ ^[0-9a-f]{40}$ && "$old" == "$new" ]] || exit 1
+          done
+          git merge-base --is-ancestor "$(jq -r .base <<< "$EXPECTED")" candidate
+          git -c credential.helper='!gh auth git-credential' push https://github.com/iketetta/HonomiTV.git refs/heads/candidate:refs/heads/my-honomi
+          echo "commit=$(git rev-parse candidate)" >> "$GITHUB_OUTPUT"
+
+  notify:
+    needs: [verify, publish]
+    if: always() && !cancelled() && github.repository == 'iketetta/HonomiTV' && github.ref == 'refs/heads/h-dev' && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && !inputs.dry_run)) && (needs.verify.result == 'failure' || needs.verify.outputs.changed == 'true')
+    permissions:
+      issues: write
+      contents: read
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
-      - name: Check commits missing from my-honomi
+      - name: Notify owner once per result
         shell: python
         env:
           GH_TOKEN: ${{ github.token }}
+          DATA: ${{ toJSON(needs.verify.outputs) }}
+          COMMIT: ${{ needs.publish.outputs.commit }}
+          RESULT: ${{ needs.publish.result }}
         run: |
           import json, os, urllib.request
-
           repo = os.environ['GITHUB_REPOSITORY']
-          base = 'my-honomi'
-          def api(path, data=None):
-              request = urllib.request.Request(
-                  f'https://api.github.com/repos/{repo}{path}',
-                  data=json.dumps(data).encode() if data else None,
-                  headers={'Authorization': 'Bearer ' + os.environ['GH_TOKEN'],
-                           'Accept': 'application/vnd.github+json', 'Content-Type': 'application/json'})
-              with urllib.request.urlopen(request, timeout=30) as response:
-                  return json.load(response)
-
-          def already_sent(marker):
-              page = 1
-              while True:
-                  batch = api(f'/issues?state=all&per_page=100&page={page}')
-                  if any(i['user']['login'] == 'github-actions[bot]' and
-                         marker in (i['body'] or '') for i in batch):
-                      return True
-                  if len(batch) < 100:
-                      return False
-                  page += 1
-
-          def check(owner, name, branch):
-              target = f'{owner}:{branch}'
-              result = api(f'/compare/{base}...{target}')
-              count = result['ahead_by']
-              print(f'{name} ({branch}): {count} 件が未反映')
-              if not count:
-                  return
-              commits = result['commits']
-              tip = commits[-1]['sha']
-              marker = f'<!-- upstream:{owner}:{branch}:{tip} -->'
-              if not api('')['has_issues']:
-                  raise RuntimeError('Settings → General → Features で Issues を有効にしてください')
-              if already_sent(marker):
+          data = json.loads(os.environ['DATA'])
+          commit = os.environ['COMMIT']
+          url = f'https://github.com/{repo}'
+          run = url + '/actions/runs/' + os.environ['GITHUB_RUN_ID']
+          if commit and os.environ['RESULT'] == 'success':
+              status = '自動マージ完了'
+          elif os.environ['RESULT'] == 'failure':
+              status = '反映時のエラー・ブランチを確認してください'
+          else:
+              status = data.get('stage') or ('ビルド・テスト・ZIP 保存のいずれかで停止' if data.get('tree') else '更新確認エラー')
+          key = ':'.join(data.get(k, '') for k in ('base', 'honomi', 'konomi'))
+          marker = f'<!-- upstream-auto:{key}:{status} -->'
+          def api(path, body=None):
+              req = urllib.request.Request(f'https://api.github.com/repos/{repo}'+path,
+                  data=json.dumps(body).encode() if body else None,
+                  headers={'Authorization': 'Bearer '+os.environ['GH_TOKEN'], 'Content-Type': 'application/json'})
+              with urllib.request.urlopen(req, timeout=30) as r:
+                  return json.load(r)
+          page = 1
+          while True:
+              batch = api(f'/issues?state=all&per_page=100&page={page}')
+              if any(i['user']['login']=='github-actions[bot]' and marker in (i['body'] or '') for i in batch):
                   print('通知済み')
-                  return
-              def quoted(value):
-                  return '    ' + ' '.join(value.split())[:160]
-              lines = [marker, f"@iketetta {owner}/{name} の {branch} に未反映の更新があります。",
-                       '', f'[my-honomi との差分]({result["html_url"]})', '',
-                       '### 未反映コミット（直近10件まで）', '']
-              for c in reversed(commits[-10:]):
-                  lines.append(quoted(c['sha'][:8] + ' ' + c['commit']['message'].partition(chr(10))[0]))
-              lines += ['', '### 変更ファイル（先頭20件まで）', '']
-              lines += [quoted(f['filename']) for f in result.get('files', [])[:20]]
-              issue = api('/issues', {'title': f'[更新] {name} {branch} — 未反映 {count} 件 ({tip[:8]})',
-                                      'body': '\n'.join(lines)})
-              print(issue['html_url'])
-
-          errors = []
-          for source in [('tsukumijima', 'KonomiTV', 'master'), ('makeding', 'HonomiTV', 'h-dev')]:
-              try:
-                  check(*source)
-              except Exception as error:
-                  print(source[1], str(error))
-                  errors.append(source[1])
-          if errors:
-              raise RuntimeError('監視失敗: ' + ', '.join(errors))
+                  break
+              if len(batch) < 100:
+                  lines = [marker, f'@iketetta {status}', '', data.get('counts', ''), f'[実行ログ]({run})']
+                  for key, label in [('honomi','HonomiTV'),('konomi','KonomiTV')]:
+                      if data.get('base') and data.get(key):
+                          lines.append(f'[{label} の差分]({url}/compare/{data["base"]}...{data[key]})')
+                  if commit:
+                      lines += [f'[反映コミット]({url}/commit/{commit})', 'Windows サーバーは未更新です。']
+                  if data.get('zip'):
+                      lines.append(f'[検証済みクライアント ZIP（14日間）]({data["zip"]})')
+                  title = f'[上流更新] {status} {data.get("counts", "")}'
+                  print(api('/issues', {'title':title, 'body':'\n\n'.join(lines)})['html_url'])
+                  break
+              page += 1
