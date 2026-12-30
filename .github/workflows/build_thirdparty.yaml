@@ -22,11 +22,11 @@ on:
 env:
   # Python のバージョン (Python Standalone Builds のリリースを指定する)
   ## ref: https://github.com/astral-sh/python-build-standalone/releases
-  PYTHON_TAG: '20261021'
+  PYTHON_TAG: '20261215'
   PYTHON_MAJOR_VERSION: '3.13'
-  PYTHON_VERSION: '3.13.17'
+  PYTHON_VERSION: '3.13.18'
   # uv のバージョン
-  UV_VERSION: '0.12.18'
+  UV_VERSION: '0.14.0'
   # FFmpeg のバージョン
   ## 公式 FFmpeg の固定タグに、libaribtlv を利用する MMT/TLV 対応パッチを適用してビルドする
   ## ビルド環境には BtbN/FFmpeg-Builds の公開済み Docker イメージを使うが、FFmpeg 本体は必ずここで再ビルドする
@@ -42,9 +42,9 @@ env:
   ## ref: https://github.com/rigaya/NVEnc/releases
   ## ref: https://github.com/rigaya/VCEEnc/releases
   ## ref: https://github.com/rigaya/rkmppenc/releases
-  QSVENCC_VERSION: '8.37'
-  NVENCC_VERSION: '9.40'
-  VCEENCC_VERSION: '9.22'
+  QSVENCC_VERSION: '8.41'
+  NVENCC_VERSION: '9.41'
+  VCEENCC_VERSION: '9.26'
   RKMPPENC_VERSION: '0.19'
   # QSVEncC 向け Intel Media Stack の固定バージョン
   ## 旧世代 iGPU との後方互換性を鑑み、各ライブラリのバージョンを動作検証済みの組み合わせへ固定する

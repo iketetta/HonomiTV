@@ -1494,7 +1494,7 @@ class ThumbnailGenerator:
         if edge_ref < 1.0:
             edge_ref = 1.0
         edge_norm = cast(NDArray[np.float32], np.clip(edge_mag_array / edge_ref, 0.0, 1.0))
-        edge_mask = cast(NDArray[np.float32], np.clip((edge_norm - 0.05) / 0.20, 0.0, 1.0))
+        edge_mask = np.clip((edge_norm - 0.05) / 0.20, 0.0, 1.0)
         edge_mask = cast(NDArray[np.float32], cv2.GaussianBlur(edge_mask, (0, 0), sigmaX=0.3))
 
         # モアレ領域は最大70%弱める
