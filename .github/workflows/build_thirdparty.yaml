@@ -27,9 +27,9 @@ env:
   ## FFmpeg-Builds は毎月末のリリースが長期間保持されるため、基本毎月末のリリースを指定する
   ## Linux 版の最新 HWEncC バイナリは libav* を静的リンクするようになり、FFmpeg 共有ライブラリの別途同梱は不要になった
   ## ref: https://github.com/BtbN/FFmpeg-Builds/releases
-  FFMPEG_TAG: 'autobuild-2026-08-31-13-27'
-  FFMPEG_MAJOR_VERSION: '9.0'
-  FFMPEG_VERSION: '9.0.1-11-ge47273f4d9'
+  FFMPEG_TAG: 'autobuild-2026-11-30-12-45'
+  FFMPEG_MAJOR_VERSION: '9.1'
+  FFMPEG_VERSION: '9.1-7-gb19b76de55'
   # QSVEncC・NVEncC・VCEEncC・rkmppenc のバージョン
   ## ref: https://github.com/rigaya/QSVEnc/releases
   ## ref: https://github.com/rigaya/NVEnc/releases
