@@ -6,6 +6,7 @@ on:
   push:
     branches:
       - master
+      - h-dev
       - recording-chase-playback
     paths:
       - '.github/workflows/build_thirdparty.yaml'
@@ -22,29 +23,28 @@ on:
 env:
   # Python のバージョン (Python Standalone Builds のリリースを指定する)
   ## ref: https://github.com/astral-sh/python-build-standalone/releases
-  PYTHON_TAG: '20261215'
+  PYTHON_TAG: '20261021'
   PYTHON_MAJOR_VERSION: '3.13'
-  PYTHON_VERSION: '3.13.18'
+  PYTHON_VERSION: '3.13.17'
   # uv のバージョン
-  UV_VERSION: '0.14.0'
-  # FFmpeg のバージョン
-  ## 公式 FFmpeg の固定タグに、libaribtlv を利用する MMT/TLV 対応パッチを適用してビルドする
-  ## ビルド環境には BtbN/FFmpeg-Builds の公開済み Docker イメージを使うが、FFmpeg 本体は必ずここで再ビルドする
-  ## ref: https://github.com/FFmpeg/FFmpeg/releases/tag/n8.1.2
-  ## ref: https://github.com/makeding/libaribtlv
-  ## ref: https://github.com/BtbN/FFmpeg-Builds
-  FFMPEG_SOURCE_TAG: 'n8.1.2'
-  FFMPEG_BUILDS_COMMIT_HASH: '8c736b2d6fe5da2a10a8896d01e53bfb0ca4f665'
-  FFMPEG_LIBARIBTLV_COMMIT_HASH: '53951c02da9deeaac8b99d9b7b35fd9706d67486'
-  LIBARIBTLV_COMMIT_HASH: '7662d16536175aea85bfffe093d958279fbd6efa'
+  UV_VERSION: '0.12.18'
+  # FFmpeg のバージョン (FFmpeg-Builds のリリースを指定する)
+  ## FFmpeg-Builds は毎月末のリリースが長期間保持されるため、基本毎月末のリリースを指定する
+  ## Linux 版の最新 HWEncC バイナリは libav* を静的リンクするようになり、FFmpeg 共有ライブラリの別途同梱は不要になった
+  ## ref: https://github.com/BtbN/FFmpeg-Builds/releases
+  FFMPEG_TAG: 'autobuild-2026-08-31-13-27'
+  FFMPEG_MAJOR_VERSION: '9.0'
+  FFMPEG_VERSION: '9.0.1-11-ge47273f4d9'
+  # MMT/TLV の映像・音声を標準 FFmpeg に渡す CLI
+  TLVDEMUX_COMMIT_HASH: '1235a77ff43d5ed0e4638d4528e6c72123a357b2'
   # QSVEncC・NVEncC・VCEEncC・rkmppenc のバージョン
   ## ref: https://github.com/rigaya/QSVEnc/releases
   ## ref: https://github.com/rigaya/NVEnc/releases
   ## ref: https://github.com/rigaya/VCEEnc/releases
   ## ref: https://github.com/rigaya/rkmppenc/releases
-  QSVENCC_VERSION: '8.41'
-  NVENCC_VERSION: '9.41'
-  VCEENCC_VERSION: '9.26'
+  QSVENCC_VERSION: '8.37'
+  NVENCC_VERSION: '9.40'
+  VCEENCC_VERSION: '9.22'
   RKMPPENC_VERSION: '0.19'
   # QSVEncC 向け Intel Media Stack の固定バージョン
   ## 旧世代 iGPU との後方互換性を鑑み、各ライブラリのバージョンを動作検証済みの組み合わせへ固定する
@@ -66,100 +66,10 @@ env:
 # ジョブの定義
 jobs:
 
-  # MMT/TLV 対応 FFmpeg のビルド
-  ## BtbN/FFmpeg-Builds のビルド環境を利用し、公式 FFmpeg の固定タグにリポジトリ内のパッチを適用する
-  ## Windows 版も Linux runner 上で MinGW 向けにクロスコンパイルする
-  build-ffmpeg:
-    strategy:
-      fail-fast: false  # 一つのビルドが失敗しても他のビルドは継続する
-      matrix:
-        include:
-          - target: win64
-            artifact_name: ffmpeg-mmt-win64
-            archive_name: ffmpeg-mmt-win64.zip
-          - target: linux64
-            artifact_name: ffmpeg-mmt-linux64
-            archive_name: ffmpeg-mmt-linux64.tar.xz
-          - target: linuxarm64
-            artifact_name: ffmpeg-mmt-linuxarm64
-            archive_name: ffmpeg-mmt-linuxarm64.tar.xz
-    runs-on: ubuntu-22.04
-    steps:
-
-      # ワークフロー本体を参照するため、HonomiTV リポジトリをチェックアウト
-      - name: Checkout Repository
-        uses: actions/checkout@v4
-
-      # FFmpeg 向け MMT/TLV パッチを固定コミットから取得
-      - name: Checkout ffmpeg-libaribtlv
-        run: |
-          git clone --filter=blob:none https://github.com/makeding/ffmpeg-libaribtlv.git
-          cd ffmpeg-libaribtlv/
-          git checkout ${{ env.FFMPEG_LIBARIBTLV_COMMIT_HASH }}
-
-      # BtbN/FFmpeg-Builds のビルドスクリプトは固定コミットを使い、仕様変更で CI が突然変化しないようにする
-      - name: Checkout FFmpeg-Builds
-        run: |
-          git clone https://github.com/BtbN/FFmpeg-Builds.git
-          cd FFmpeg-Builds/
-          git checkout ${{ env.FFMPEG_BUILDS_COMMIT_HASH }}
-
-      # libaribtlv を静的リンクした FFmpeg に MMT/TLV パッチを適用し、従来と同じ GPL shared 構成でビルド
-      ## FFmpeg-Builds の build.sh には FFmpeg 本体向けパッチフックがないため、
-      ## ビルド用コンテナーへ patches/ffmpeg/ を read-only mount し、configure より前に git apply する処理を追加する
-      - name: Build Patched FFmpeg
-        working-directory: FFmpeg-Builds/
-        env:
-          FFMPEG_PATCH_DIR: ${{ github.workspace }}/ffmpeg-libaribtlv/patches/ffmpeg-8.1.2
-          FFMPEG_REPO_OVERRIDE: https://github.com/FFmpeg/FFmpeg.git
-          GIT_BRANCH_OVERRIDE: ${{ env.FFMPEG_SOURCE_TAG }}
-        run: |
-          # BtbN の latest イメージに含まれる liboapv は、固定済み FFmpeg 8.1.2 より新しい API の場合がある。
-          ## KonomiTV では APV encoder を利用しないため明示的に無効化し、イメージ内の不要な依存更新からビルドを隔離する。
-          sed -i '/^    rm -rf ffmpeg prefix$/c\    rm -rf ffmpeg prefix libaribtlv\n\n    git clone --filter=blob:none https://github.com/makeding/libaribtlv.git libaribtlv\n    cd libaribtlv\n    git checkout ${{ env.LIBARIBTLV_COMMIT_HASH }}\n    cmake -GNinja -S . -B build -DCMAKE_TOOLCHAIN_FILE="\\$FFBUILD_CMAKE_TOOLCHAIN" -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/ffbuild/prefix -DCMAKE_INSTALL_LIBDIR=lib -DBUILD_SHARED_LIBS=OFF -DBUILD_TESTING=OFF\n    cmake --build build -j"\\$(nproc)"\n    cmake --install build\n    sed -i "s/^Cflags:/Cflags: -DARIBTLV_STATIC/" /ffbuild/prefix/lib/pkgconfig/libaribtlv.pc\n    export PKG_CONFIG_PATH="/ffbuild/prefix/lib/pkgconfig:\\$PKG_CONFIG_PATH"\n    export FF_CONFIGURE="\\$FF_CONFIGURE --enable-libaribtlv --disable-liboapv"\n    cd /ffbuild' build.sh
-          sed -i '/^    cd ffmpeg$/a\    for patch in /ffmpeg-patches/*.patch; do git apply "\\$patch"; done' build.sh
-          sed -i '/^    make install install-doc$/a\    cp /ffbuild/libaribtlv/LICENSE /ffbuild/prefix/share/doc/ffmpeg/LICENSE-libaribtlv.txt' build.sh
-          sed -i 's|-v "$BUILD_SCRIPT":/build.sh|-v "$BUILD_SCRIPT":/build.sh -v "$FFMPEG_PATCH_DIR":/ffmpeg-patches:ro|' build.sh
-
-          # build.sh は GITHUB_REPOSITORY からイメージ名を組み立てるため、公式イメージを実行中のリポジリ名に付け替える
-          official_image="ghcr.io/btbn/ffmpeg-builds/${{ matrix.target }}-gpl-shared-8.1:latest"
-          local_image="ghcr.io/${GITHUB_REPOSITORY,,}/${{ matrix.target }}-gpl-shared-8.1:latest"
-          docker pull "$official_image"
-          docker tag "$official_image" "$local_image"
-
-          ./build.sh ${{ matrix.target }} gpl-shared 8.1
-
-          # FFmpeg-Builds が生成したバージョン付きファイル名を、後続 job から固定名で参照できるように変更する
-          mapfile -t archives < <(find artifacts -maxdepth 1 -type f \( -name '*.zip' -o -name '*.tar.xz' \) | sort)
-          if [ "${#archives[@]}" -ne 1 ]; then
-            echo "Expected exactly one FFmpeg archive, found ${#archives[@]}." >&2
-            find artifacts -maxdepth 1 -type f -print | sort >&2
-            exit 1
-          fi
-          mv "${archives[0]}" "../${{ matrix.archive_name }}"
-
-      # 既に zip / tar.xz で圧縮済みのため、Artifact 側では再圧縮しない
-      - name: Upload Patched FFmpeg as Artifact
-        uses: actions/upload-artifact@v7
-        with:
-          name: ${{ matrix.artifact_name }}
-          path: ${{ matrix.archive_name }}
-          if-no-files-found: error
-          archive: false
-
   # Windows 向けのサードパーティーライブラリのビルド
   build-windows:
-    needs: build-ffmpeg
     runs-on: windows-2022
     steps:
-
-      # MMT/TLV 対応済み FFmpeg のクロスコンパイル成果物をダウンロード
-      - name: Download Patched FFmpeg
-        uses: actions/download-artifact@v8
-        with:
-          # archive: false の Artifact 名はアップロード対象のファイル名になる
-          name: ffmpeg-mmt-win64.zip
-          path: .
 
       # MSBuild を PATH に追加
       - name: Add MSBuild to PATH
@@ -168,6 +78,29 @@ jobs:
       # サードパーティーライブラリの配置フォルダを作成
       - name: Create Thirdparty Folder
         run: mkdir thirdparty/
+
+      - name: Checkout tlvdemux
+        uses: actions/checkout@v4
+        with:
+          repository: makeding/tlvdemux
+          ref: ${{ env.TLVDEMUX_COMMIT_HASH }}
+          path: tlvdemux
+
+      - name: Build standalone tlvdemux
+        shell: bash
+        run: |
+          vcpkg install zlib:x64-mingw-static --triplet x64-mingw-static
+          cmake -S tlvdemux -B tlvdemux/build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_TOOLCHAIN_FILE="$(cygpath -m "$VCPKG_INSTALLATION_ROOT")/scripts/buildsystems/vcpkg.cmake" \
+            -DVCPKG_TARGET_TRIPLET=x64-mingw-static -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++ \
+            -DBUILD_TESTING=OFF -DBUILD_SHARED_LIBS=OFF -DZLIB_USE_STATIC_LIBS=ON \
+            "-DCMAKE_EXE_LINKER_FLAGS=-static -static-libgcc -static-libstdc++ -mconsole"
+          cmake --build tlvdemux/build --target tlvdemux-cli --parallel
+          mkdir thirdparty/tlvdemux
+          cp tlvdemux/build/tlvdemux.exe thirdparty/tlvdemux/
+          cp tlvdemux/LICENSE thirdparty/tlvdemux/License.txt
+          cp tlvdemux/build/_deps/libaribtlv-src/LICENSE thirdparty/tlvdemux/License-libaribtlv.txt
+          thirdparty/tlvdemux/tlvdemux.exe pipe --help 2>&1 | grep -F -- '--primary-layer-only'
 
       # tsreadex のビルド
       - name: Build tsreadex
@@ -221,17 +154,17 @@ jobs:
           cp akebi-https-server.exe ../thirdparty/Akebi/akebi-https-server.exe
           cp License.txt ../thirdparty/Akebi/
 
-      # FFmpeg・QSVEncC・NVEncC・VCEEncC のアーカイブの配置
-      # FFmpeg は先行 job のビルド成果物、HWEncC は公開済みアーカイブを使う
+      # FFmpeg・QSVEncC・NVEncC・VCEEncC のアーカイブのダウンロード
+      # 実際にビルドすると時間がかかりすぎるので、アーカイブをダウンロードして配置する
       - name: Download and Deploy Encoder Archives
         run: |
 
-          # FFmpeg のビルド成果物を展開
-          7z x -y ffmpeg-mmt-win64.zip
+          # FFmpeg のアーカイブのダウンロード
+          curl -fSLO https://github.com/BtbN/FFmpeg-Builds/releases/download/${{ env.FFMPEG_TAG }}/ffmpeg-n${{ env.FFMPEG_VERSION }}-win64-gpl-shared-${{ env.FFMPEG_MAJOR_VERSION }}.zip
+          7z x -y ffmpeg-n${{ env.FFMPEG_VERSION }}-win64-gpl-shared-${{ env.FFMPEG_MAJOR_VERSION }}.zip
           mkdir thirdparty/FFmpeg/
-          cp ffmpeg-*/bin/* thirdparty/FFmpeg/
-          cp ffmpeg-*/LICENSE.txt thirdparty/FFmpeg/License.txt
-          cp ffmpeg-*/doc/LICENSE-libaribtlv.txt thirdparty/FFmpeg/License-libaribtlv.txt
+          cp ffmpeg-n${{ env.FFMPEG_VERSION }}-win64-gpl-shared-${{ env.FFMPEG_MAJOR_VERSION }}/bin/* thirdparty/FFmpeg/
+          cp ffmpeg-n${{ env.FFMPEG_VERSION }}-win64-gpl-shared-${{ env.FFMPEG_MAJOR_VERSION }}/LICENSE.txt thirdparty/FFmpeg/License.txt
           rm thirdparty/FFmpeg/ffplay.exe
 
           # QSVEncC のアーカイブのダウンロード
@@ -300,8 +233,109 @@ jobs:
           path: thirdparty-windows.7z
 
   # Linux 向けのサードパーティーライブラリのビルド
+  # x64 の重いビルドは独立した runner で並行して行う。
+  # 中間成果物は実行権限とシンボリックリンクを保持するため tar で受け渡す。
+  build-intel-media-stack:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      # Intel Media Stack ビルド成果物のキャッシュを復元 (x64 のみ)
+      # 同一バージョン構成であれば再ビルドを省略し、CI 時間を短縮する
+      - name: Restore Intel Media Stack Build Cache (for x64)
+        uses: actions/cache@v4
+        with:
+          path: intel-media-stack/artifact
+          key: intel-media-stack-amd64-${{ env.INTEL_GMMLIB_TAG }}-${{ env.INTEL_LIBVA_TAG }}-${{ env.INTEL_MEDIA_DRIVER_TAG }}-${{ env.INTEL_MEDIASDK_TAG }}-${{ env.INTEL_ONEVPL_GPU_TAG }}-${{ hashFiles('.github/workflows/scripts/build_intel_media_stack_standalone.sh', '.github/workflows/patches/**') }}
+      - name: Build Intel Media Stack
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y patchelf
+          mkdir thirdparty
+          # QSV/NV/VCEEncC 向けの共有ライブラリ配置先を作成
+          ## 最新の Linux 版 HWEncC バイナリは libav* を静的リンクしているため、
+          ## ここでは QSVEncC 向け Intel Media Stack を同梱する
+          mkdir thirdparty/Library/
+
+          # QSVEncC が依存する Intel Media Stack を Ubuntu 20.04 ベースで自前ビルドして同梱
+          ## QSVEncC 本体は再ビルドせず、Intel 系ライブラリのみを glibc 互換の同梱構成としてまとめる
+          ## libva には同梱ディレクトリ基準の相対探索へ切り替えるパッチを適用し、
+          ## 旧世代 GPU 向けの libmfxhw64.so と新世代 GPU 向けの libmfx-gen.so.1.2 を同梱して後方互換性を維持する
+          ## thirdparty/Library/ 自体を /lib/x86_64-linux-gnu 相当の配置先として扱い、
+          ## サブディレクトリとして dri/ と libmfx-gen/ のみを許容する
+          if [ ! -e intel-media-stack/artifact/Library/dri/iHD_drv_video.so ] || [ ! -e intel-media-stack/artifact/Library/libva.so.2 ] || [ ! -e intel-media-stack/artifact/Library/libmfxhw64.so.1 ] || [ ! -e intel-media-stack/artifact/Library/libmfx-gen.so.1.2 ] || [ ! -e intel-media-stack/artifact/Library/libmfx-gen/enctools.so ]; then
+            docker run --rm -i \
+              -v "$(pwd):/work" \
+              -w /work \
+              -e HOST_UID=$(id -u) \
+              -e HOST_GID=$(id -g) \
+              -e INTEL_GMMLIB_TAG=${{ env.INTEL_GMMLIB_TAG }} \
+              -e INTEL_LIBVA_TAG=${{ env.INTEL_LIBVA_TAG }} \
+              -e INTEL_MEDIA_DRIVER_TAG=${{ env.INTEL_MEDIA_DRIVER_TAG }} \
+              -e INTEL_MEDIASDK_TAG=${{ env.INTEL_MEDIASDK_TAG }} \
+              -e INTEL_ONEVPL_GPU_TAG=${{ env.INTEL_ONEVPL_GPU_TAG }} \
+              ubuntu:20.04 \
+              bash /work/.github/workflows/scripts/build_intel_media_stack_standalone.sh /work/intel-media-stack
+          else
+            echo 'Intel Media Stack build cache hit. Skip rebuilding Intel Media Stack.'
+          fi
+
+          # Intel Media Stack の成果物レイアウトを検証
+          ## 万が一 thirdparty/Library/ 以下にさらに lib/ や usr/ のような余計なネストが残っていた場合はその場で失敗させる
+          if [ -d intel-media-stack/artifact/Library/lib ] || [ -d intel-media-stack/artifact/Library/usr ]; then
+            echo 'Unexpected Intel Media Stack artifact layout. Only dri/ and libmfx-gen/ are allowed under Library/.' >&2
+            find intel-media-stack/artifact/Library -maxdepth 2 -type d | sort >&2
+            exit 1
+          fi
+
+          # Intel Media Stack の成果物を thirdparty/Library にコピー
+          mkdir -p thirdparty/Library/dri
+          mkdir -p thirdparty/Library/libmfx-gen
+          cp -a intel-media-stack/artifact/Library/. thirdparty/Library/
+          find thirdparty/Library -maxdepth 1 -name '*.so*' -not -type l -not -type d -print0 | while IFS= read -r -d '' fn; do patchelf --set-rpath '$ORIGIN:$ORIGIN/../lib:$ORIGIN/../Library' "$fn"; done
+          find thirdparty/Library/libmfx-gen -name '*.so*' -not -type l -not -type d -print0 | while IFS= read -r -d '' fn; do patchelf --set-rpath '$ORIGIN:$ORIGIN/..' "$fn"; done
+          patchelf --set-rpath '$ORIGIN:$ORIGIN/..' thirdparty/Library/dri/iHD_drv_video.so
+          find thirdparty/Library -name '*.so*' -not -type l -not -type d -exec chmod a+x {} +
+          tar cf linux-x64-intel.tar thirdparty/Library
+      - name: Upload intel
+        uses: actions/upload-artifact@v7
+        with:
+          path: linux-x64-intel.tar
+          retention-days: 1
+          if-no-files-found: error
+          archive: false
+
+  build-cm-analysis:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      # chapter_exe / logoframe / join_logo_scp と専用 FFMS2 ランタイムを構築する (x64 のみ)
+      ## 実行時依存は thirdparty/CMAnalysis 内へまとめるため、導入先で追加パッケージを要求しない。
+      ## FFMS2 は VAAPI を優先し、利用できない環境ではサーバー側が CPU デコードへフォールバックする。
+      - name: Build CM Analysis Runtime (for x64)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            autoconf automake ccache cmake git libbz2-dev libdrm-dev liblzma-dev libtool libva-dev \
+            meson nasm ninja-build patch patchelf pkg-config yasm zlib1g-dev
+          SOURCE_ROOT="${RUNNER_TEMP}/konomitv-cm-analysis-sources" \
+          OUTPUT_ROOT="${GITHUB_WORKSPACE}/thirdparty" \
+            bash docker/thirdparty/build-cm-analysis.sh
+          test -x thirdparty/CMAnalysis/chapter_exe
+          test -x thirdparty/CMAnalysis/ffmsindex
+          test -x thirdparty/CMAnalysis/logoframe
+          test -x thirdparty/CMAnalysis/join_logo_scp
+          test -s thirdparty/CMAnalysis/libffms2.so.3
+          python3 -m json.tool thirdparty/CMAnalysis/Runtime-Manifest.json > /dev/null
+          tar cf linux-x64-cm.tar thirdparty/CMAnalysis
+      - name: Upload cm
+        uses: actions/upload-artifact@v7
+        with:
+          path: linux-x64-cm.tar
+          retention-days: 1
+          if-no-files-found: error
+          archive: false
+
   build-linux:
-    needs: build-ffmpeg
     strategy:
       fail-fast: false  # 一つのビルドが失敗しても他のビルドは継続する
       matrix:
@@ -312,28 +346,16 @@ jobs:
             # x86_64_v2 にすると2008年以降の CPU に搭載されている SSE 命令が使える
             # ref: https://gregoryszorc.com/docs/python-build-standalone/main/running.html
             python_arch_name: x86_64_v2
-            artifact_suffix: ''
-            ffmpeg_archive_name: ffmpeg-mmt-linux64.tar.xz
           # arm64 アーキテクチャ向けのビルド設定
           - arch: arm64
             runner: ubuntu-22.04-arm
             python_arch_name: aarch64
-            artifact_suffix: '-arm'
-            ffmpeg_archive_name: ffmpeg-mmt-linuxarm64.tar.xz
     runs-on: ${{ matrix.runner }}
     steps:
 
       # build_thirdparty.yaml から参照する script / patch を使うため、リポジトリをチェックアウト
       - name: Checkout Repository
         uses: actions/checkout@v4
-
-      # アーキテクチャごとの MMT/TLV 対応済み FFmpeg ビルド成果物をダウンロード
-      - name: Download Patched FFmpeg
-        uses: actions/download-artifact@v8
-        with:
-          # archive: false の Artifact 名はアップロード対象のファイル名になる
-          name: ${{ matrix.ffmpeg_archive_name }}
-          path: .
 
       # Docker Buildx のセットアップ
       - name: Set up Docker Buildx
@@ -366,14 +388,27 @@ jobs:
       - name: Create Thirdparty Folder
         run: mkdir thirdparty/
 
-      # Intel Media Stack ビルド成果物のキャッシュを復元 (x64 のみ)
-      # 同一バージョン構成であれば再ビルドを省略し、CI 時間を短縮する
-      - name: Restore Intel Media Stack Build Cache (for x64)
-        if: matrix.arch == 'amd64'
-        uses: actions/cache@v4
+      - name: Checkout tlvdemux
+        uses: actions/checkout@v4
         with:
-          path: intel-media-stack/artifact
-          key: intel-media-stack-${{ matrix.arch }}-${{ env.INTEL_GMMLIB_TAG }}-${{ env.INTEL_LIBVA_TAG }}-${{ env.INTEL_MEDIA_DRIVER_TAG }}-${{ env.INTEL_MEDIASDK_TAG }}-${{ env.INTEL_ONEVPL_GPU_TAG }}-${{ hashFiles('.github/workflows/scripts/build_intel_media_stack_standalone.sh', '.github/workflows/patches/**') }}
+          repository: makeding/tlvdemux
+          ref: ${{ env.TLVDEMUX_COMMIT_HASH }}
+          path: tlvdemux
+
+      - name: Build standalone tlvdemux
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build zlib1g-dev
+          cmake -S tlvdemux -B tlvdemux/build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_TESTING=OFF -DBUILD_SHARED_LIBS=OFF -DZLIB_USE_STATIC_LIBS=ON \
+            "-DCMAKE_EXE_LINKER_FLAGS=-static -static-libgcc -static-libstdc++"
+          cmake --build tlvdemux/build --target tlvdemux-cli --parallel
+          install -Dm755 tlvdemux/build/tlvdemux thirdparty/tlvdemux/tlvdemux.elf
+          cp tlvdemux/LICENSE thirdparty/tlvdemux/License.txt
+          cp tlvdemux/build/_deps/libaribtlv-src/LICENSE thirdparty/tlvdemux/License-libaribtlv.txt
+          docker run --rm -v "$PWD/thirdparty:/thirdparty:ro" ubuntu:20.04-custom \
+            /thirdparty/tlvdemux/tlvdemux.elf pipe --help 2>&1 | grep -F -- '--primary-layer-only'
+
 
       # tsreadex のビルド
       - name: Build tsreadex
@@ -451,13 +486,13 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y p7zip-full patchelf
 
-          # FFmpeg のビルド成果物を展開
-          tar xvf ${{ matrix.ffmpeg_archive_name }}
+          # FFmpeg のアーカイブのダウンロード
+          curl -fSLO https://github.com/BtbN/FFmpeg-Builds/releases/download/${{ env.FFMPEG_TAG }}/ffmpeg-n${{ env.FFMPEG_VERSION }}-linux64-gpl-shared-${{ env.FFMPEG_MAJOR_VERSION }}.tar.xz
+          tar xvf ffmpeg-n${{ env.FFMPEG_VERSION }}-linux64-gpl-shared-${{ env.FFMPEG_MAJOR_VERSION }}.tar.xz
           mkdir thirdparty/FFmpeg/
-          cp ffmpeg-*/bin/* thirdparty/FFmpeg/
-          cp -r ffmpeg-*/lib/* thirdparty/FFmpeg/
-          cp ffmpeg-*/LICENSE.txt thirdparty/FFmpeg/License.txt
-          cp ffmpeg-*/doc/LICENSE-libaribtlv.txt thirdparty/FFmpeg/License-libaribtlv.txt
+          cp ffmpeg-n${{ env.FFMPEG_VERSION }}-linux64-gpl-shared-${{ env.FFMPEG_MAJOR_VERSION }}/bin/* thirdparty/FFmpeg/
+          cp -r ffmpeg-n${{ env.FFMPEG_VERSION }}-linux64-gpl-shared-${{ env.FFMPEG_MAJOR_VERSION }}/lib/* thirdparty/FFmpeg/
+          cp ffmpeg-n${{ env.FFMPEG_VERSION }}-linux64-gpl-shared-${{ env.FFMPEG_MAJOR_VERSION }}/LICENSE.txt thirdparty/FFmpeg/License.txt
           rm -rf thirdparty/FFmpeg/pkgconfig
           mv thirdparty/FFmpeg/ffmpeg thirdparty/FFmpeg/ffmpeg.elf
           mv thirdparty/FFmpeg/ffprobe thirdparty/FFmpeg/ffprobe.elf
@@ -467,50 +502,6 @@ jobs:
           chmod a+x thirdparty/FFmpeg/ffprobe.elf
           patchelf --set-rpath '$ORIGIN:$ORIGIN/../lib:$ORIGIN/../Library' thirdparty/FFmpeg/ffprobe.elf
 
-          # QSV/NV/VCEEncC 向けの共有ライブラリ配置先を作成
-          ## 最新の Linux 版 HWEncC バイナリは libav* を静的リンクしているため、
-          ## ここでは QSVEncC 向け Intel Media Stack を同梱する
-          mkdir thirdparty/Library/
-
-          # QSVEncC が依存する Intel Media Stack を Ubuntu 20.04 ベースで自前ビルドして同梱
-          ## QSVEncC 本体は再ビルドせず、Intel 系ライブラリのみを glibc 互換の同梱構成としてまとめる
-          ## libva には同梱ディレクトリ基準の相対探索へ切り替えるパッチを適用し、
-          ## 旧世代 GPU 向けの libmfxhw64.so と新世代 GPU 向けの libmfx-gen.so.1.2 を同梱して後方互換性を維持する
-          ## thirdparty/Library/ 自体を /lib/x86_64-linux-gnu 相当の配置先として扱い、
-          ## サブディレクトリとして dri/ と libmfx-gen/ のみを許容する
-          if [ ! -e intel-media-stack/artifact/Library/dri/iHD_drv_video.so ] || [ ! -e intel-media-stack/artifact/Library/libva.so.2 ] || [ ! -e intel-media-stack/artifact/Library/libmfxhw64.so.1 ] || [ ! -e intel-media-stack/artifact/Library/libmfx-gen.so.1.2 ] || [ ! -e intel-media-stack/artifact/Library/libmfx-gen/enctools.so ]; then
-            docker run --rm -i \
-              -v "$(pwd):/work" \
-              -w /work \
-              -e HOST_UID=$(id -u) \
-              -e HOST_GID=$(id -g) \
-              -e INTEL_GMMLIB_TAG=${{ env.INTEL_GMMLIB_TAG }} \
-              -e INTEL_LIBVA_TAG=${{ env.INTEL_LIBVA_TAG }} \
-              -e INTEL_MEDIA_DRIVER_TAG=${{ env.INTEL_MEDIA_DRIVER_TAG }} \
-              -e INTEL_MEDIASDK_TAG=${{ env.INTEL_MEDIASDK_TAG }} \
-              -e INTEL_ONEVPL_GPU_TAG=${{ env.INTEL_ONEVPL_GPU_TAG }} \
-              ubuntu:20.04-custom \
-              bash /work/.github/workflows/scripts/build_intel_media_stack_standalone.sh /work/intel-media-stack
-          else
-            echo 'Intel Media Stack build cache hit. Skip rebuilding Intel Media Stack.'
-          fi
-
-          # Intel Media Stack の成果物レイアウトを検証
-          ## 万が一 thirdparty/Library/ 以下にさらに lib/ や usr/ のような余計なネストが残っていた場合はその場で失敗させる
-          if [ -d intel-media-stack/artifact/Library/lib ] || [ -d intel-media-stack/artifact/Library/usr ]; then
-            echo 'Unexpected Intel Media Stack artifact layout. Only dri/ and libmfx-gen/ are allowed under Library/.' >&2
-            find intel-media-stack/artifact/Library -maxdepth 2 -type d | sort >&2
-            exit 1
-          fi
-
-          # Intel Media Stack の成果物を thirdparty/Library にコピー
-          mkdir -p thirdparty/Library/dri
-          mkdir -p thirdparty/Library/libmfx-gen
-          cp -a intel-media-stack/artifact/Library/. thirdparty/Library/
-          find thirdparty/Library -maxdepth 1 -name '*.so*' -not -type l -not -type d -print0 | while IFS= read -r -d '' fn; do patchelf --set-rpath '$ORIGIN:$ORIGIN/../lib:$ORIGIN/../Library' "$fn"; done
-          find thirdparty/Library/libmfx-gen -name '*.so*' -not -type l -not -type d -print0 | while IFS= read -r -d '' fn; do patchelf --set-rpath '$ORIGIN:$ORIGIN/..' "$fn"; done
-          patchelf --set-rpath '$ORIGIN:$ORIGIN/..' thirdparty/Library/dri/iHD_drv_video.so
-          find thirdparty/Library -name '*.so*' -not -type l -not -type d -exec chmod a+x {} +
 
           # QSVEncC のアーカイブのダウンロード
           curl -fSLO https://github.com/rigaya/QSVEnc/releases/download/${{ env.QSVENCC_VERSION }}/qsvencc_${{ env.QSVENCC_VERSION }}_amd64.deb
@@ -555,13 +546,13 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y p7zip-full patchelf
 
-          # FFmpeg のビルド成果物を展開
-          tar xvf ${{ matrix.ffmpeg_archive_name }}
+          # FFmpeg のアーカイブのダウンロード
+          curl -fSLO https://github.com/BtbN/FFmpeg-Builds/releases/download/${{ env.FFMPEG_TAG }}/ffmpeg-n${{ env.FFMPEG_VERSION }}-linuxarm64-gpl-shared-${{ env.FFMPEG_MAJOR_VERSION }}.tar.xz
+          tar xvf ffmpeg-n${{ env.FFMPEG_VERSION }}-linuxarm64-gpl-shared-${{ env.FFMPEG_MAJOR_VERSION }}.tar.xz
           mkdir thirdparty/FFmpeg/
-          cp ffmpeg-*/bin/* thirdparty/FFmpeg/
-          cp -r ffmpeg-*/lib/* thirdparty/FFmpeg/
-          cp ffmpeg-*/LICENSE.txt thirdparty/FFmpeg/License.txt
-          cp ffmpeg-*/doc/LICENSE-libaribtlv.txt thirdparty/FFmpeg/License-libaribtlv.txt
+          cp ffmpeg-n${{ env.FFMPEG_VERSION }}-linuxarm64-gpl-shared-${{ env.FFMPEG_MAJOR_VERSION }}/bin/* thirdparty/FFmpeg/
+          cp -r ffmpeg-n${{ env.FFMPEG_VERSION }}-linuxarm64-gpl-shared-${{ env.FFMPEG_MAJOR_VERSION }}/lib/* thirdparty/FFmpeg/
+          cp ffmpeg-n${{ env.FFMPEG_VERSION }}-linuxarm64-gpl-shared-${{ env.FFMPEG_MAJOR_VERSION }}/LICENSE.txt thirdparty/FFmpeg/License.txt
           rm -rf thirdparty/FFmpeg/pkgconfig
           mv thirdparty/FFmpeg/ffmpeg thirdparty/FFmpeg/ffmpeg.elf
           mv thirdparty/FFmpeg/ffprobe thirdparty/FFmpeg/ffprobe.elf
@@ -618,39 +609,102 @@ jobs:
           ./bin/python -m poetry --version
           ./bin/python -m poetry env use ./bin/python
 
-      # chapter_exe / logoframe / join_logo_scp と専用 FFMS2 ランタイムを構築する (x64 のみ)
-      ## 実行時依存は thirdparty/CMAnalysis 内へまとめるため、導入先で追加パッケージを要求しない。
-      ## FFMS2 は VAAPI を優先し、利用できない環境ではサーバー側が CPU デコードへフォールバックする。
-      - name: Build CM Analysis Runtime (for x64)
+      - name: Archive Linux x64 base
         if: matrix.arch == 'amd64'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            autoconf automake ccache cmake git libbz2-dev libdrm-dev liblzma-dev libtool libva-dev \
-            meson nasm ninja-build patch patchelf pkg-config yasm zlib1g-dev
-          SOURCE_ROOT="${RUNNER_TEMP}/konomitv-cm-analysis-sources" \
-          OUTPUT_ROOT="${GITHUB_WORKSPACE}/thirdparty" \
-            bash docker/thirdparty/build-cm-analysis.sh
-          test -x thirdparty/CMAnalysis/chapter_exe
-          test -x thirdparty/CMAnalysis/ffmsindex
-          test -x thirdparty/CMAnalysis/logoframe
-          test -x thirdparty/CMAnalysis/join_logo_scp
-          test -s thirdparty/CMAnalysis/libffms2.so.3
-          python3 -m json.tool thirdparty/CMAnalysis/Runtime-Manifest.json > /dev/null
+        run: tar cf linux-x64-base.tar thirdparty
+      - name: Upload base
+        if: matrix.arch == 'amd64'
+        uses: actions/upload-artifact@v7
+        with:
+          path: linux-x64-base.tar
+          retention-days: 1
+          if-no-files-found: error
+          archive: false
 
       # サードパーティーライブラリを tar.xz で圧縮
       # ファイルサイズ縮減のため、圧縮をかなり強めに掛けている
       # ref: https://axelstudios.github.io/7z/#!/
       - name: Compress Thirdparty Libraries
+        if: matrix.arch == 'arm64'
         run: |
-          tar cvf thirdparty-linux${{ matrix.artifact_suffix }}.tar thirdparty
-          7z a -txz -m0=LZMA2 -mx=9 -md=128m -mfb=128 -mmt=on thirdparty-linux${{ matrix.artifact_suffix }}.tar.xz thirdparty-linux${{ matrix.artifact_suffix }}.tar
+          tar cvf thirdparty-linux-arm.tar thirdparty
+          7z a -txz -m0=LZMA2 -mx=9 -md=128m -mfb=128 -mmt=on thirdparty-linux-arm.tar.xz thirdparty-linux-arm.tar
+
+      # tar.xz で圧縮済みのサードパーティーライブラリを、Artifact 側で再圧縮せずにアップロード
+      - name: Upload Thirdparty Libraries as Artifact
+        if: matrix.arch == 'arm64'
+        uses: actions/upload-artifact@v7
+        with:
+          name: thirdparty-linux-arm.tar.xz
+          path: thirdparty-linux-arm.tar.xz
+          if-no-files-found: error
+          archive: false
+
+  package-linux-x64:
+    needs: [build-linux, build-intel-media-stack, build-cm-analysis]
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: linux-x64-*.tar
+          merge-multiple: true
+      - name: Assemble Linux x64 libraries
+        run: |
+          for part in base intel cm; do
+            tar xf "linux-x64-$part.tar"
+          done
+          test -x thirdparty/CMAnalysis/chapter_exe
+          test -s thirdparty/Library/dri/iHD_drv_video.so
+          thirdparty/tlvdemux/tlvdemux.elf --version
+      # サードパーティーライブラリを tar.xz で圧縮
+      # ファイルサイズ縮減のため、圧縮をかなり強めに掛けている
+      # ref: https://axelstudios.github.io/7z/#!/
+      - name: Compress Thirdparty Libraries
+        run: |
+          tar cvf thirdparty-linux.tar thirdparty
+          7z a -txz -m0=LZMA2 -mx=9 -md=128m -mfb=128 -mmt=on thirdparty-linux.tar.xz thirdparty-linux.tar
 
       # tar.xz で圧縮済みのサードパーティーライブラリを、Artifact 側で再圧縮せずにアップロード
       - name: Upload Thirdparty Libraries as Artifact
         uses: actions/upload-artifact@v7
         with:
-          name: thirdparty-linux${{ matrix.artifact_suffix }}.tar.xz
-          path: thirdparty-linux${{ matrix.artifact_suffix }}.tar.xz
+          name: thirdparty-linux.tar.xz
+          path: thirdparty-linux.tar.xz
           if-no-files-found: error
           archive: false
+
+  # 3 環境の成果物が揃ってから、開発版の固定ダウンロード先を更新する。
+  publish-thirdparty:
+    if: github.repository == 'makeding/HonomiTV' && github.ref == 'refs/heads/h-dev'
+    needs: [build-windows, package-linux-x64]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    concurrency: honomitv-thirdparty-release
+    steps:
+      - name: Download thirdparty archives
+        uses: actions/download-artifact@v8
+        with:
+          pattern: thirdparty-*
+          merge-multiple: true
+      - name: Verify packaged executables
+        run: |
+          listing="$(7z l -ba thirdparty-windows.7z)"
+          for tool in tlvdemux/tlvdemux FFmpeg/ffmpeg FFmpeg/ffprobe; do
+            grep -F "thirdparty/$tool.exe" <<< "$listing"
+          done
+          for archive in thirdparty-linux.tar.xz thirdparty-linux-arm.tar.xz; do
+            tar -tJf "$archive" thirdparty/tlvdemux/tlvdemux.elf thirdparty/FFmpeg/ffmpeg.elf thirdparty/FFmpeg/ffprobe.elf
+          done
+      - name: Publish thirdparty archives
+        uses: ncipollo/release-action@v1
+        with:
+          tag: thirdparty
+          commit: ${{ github.sha }}
+          name: HonomiTV Thirdparty
+          prerelease: true
+          makeLatest: false
+          allowUpdates: true
+          replacesArtifacts: true
+          artifactErrorsFailBuild: true
+          artifacts: thirdparty-windows.7z,thirdparty-linux.tar.xz,thirdparty-linux-arm.tar.xz

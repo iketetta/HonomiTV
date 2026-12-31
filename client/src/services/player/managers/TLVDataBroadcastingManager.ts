@@ -11,6 +11,7 @@ import type {
     AribMediaPlaneUnmountReason,
     ProgramInfo,
     ReceiverMedia,
+    RuntimeEvent,
     RuntimeWindow,
 } from 'libaribhtml5';
 
@@ -97,19 +98,6 @@ type ViewerParticipationHost = AribReceiverHost & {
     resetViewerParticipationNotifications?: () => void;
 };
 
-type ReceiverStreamEvent = {
-    source: {
-        original_network_id?: number;
-        tlv_stream_id?: number;
-        service_id?: number;
-        event_message_tag: number;
-    };
-    message_group_id: number;
-    message_id: number;
-    message_version: number;
-    private_data_byte: string;
-};
-
 interface RuntimeHostWindow extends Window {
     __ARIB_HTML5_INSTALL__?: (target: RuntimeWindow) => void;
 }
@@ -141,8 +129,8 @@ type ReceiverInfo = {
  * MSE 接続済みの video を iframe へ移動すると Chromium が MediaSource を閉じるため、
  * DOM の親子関係は維持したまま位置と大きさだけを更新する。
  *
- * 通常は iframe の背面 (z=1) に置く。既定寸法の object を前景 wrapper が映像窓として包む
- * 放送ページだけは、iframe と同じ z=2 の後続 sibling にして映像窓を前へ戻す。
+ * 全画面映像では操作案内を重ねるため iframe の背面 (z=1) に置く。
+ * 放送ページの背景に埋め込む小窓だけは、前景指定に従って映像を手前に戻す。
  */
 class DPlayerMediaPlaneAdapter implements AribMediaPlaneAdapter {
 
@@ -194,6 +182,8 @@ class DPlayerMediaPlaneAdapter implements AribMediaPlaneAdapter {
         this.managed_video = video;
 
         const percent = (value: number, extent: number): string => `${value / extent * 100}%`;
+        const fullscreen = plane.x === 0 && plane.y === 0 &&
+            plane.width === plane.screenWidth && plane.height === plane.screenHeight;
         Object.assign(video.style, {
             position: 'absolute',
             left: percent(plane.x, plane.screenWidth),
@@ -207,7 +197,7 @@ class DPlayerMediaPlaneAdapter implements AribMediaPlaneAdapter {
             objectFit: 'contain',
             background: '#000',
             pointerEvents: 'none',
-            zIndex: plane.layer.externalPlacement === 'above-application' ? '2' : '1',
+            zIndex: !fullscreen && plane.layer.externalPlacement === 'above-application' ? '2' : '1',
         });
     }
 
@@ -542,6 +532,7 @@ class TLVDataBroadcastingManager implements PlayerManager {
 
     private async beginSession(): Promise<void> {
         const generation = ++this.session_generation;
+        this.host?.clearCurrentStreamEvents();
         this.resource_revisions.clear();
         this.applications.clear();
         this.program_events.clear();
@@ -811,7 +802,7 @@ class TLVDataBroadcastingManager implements PlayerManager {
         if (!event || event.currentNext === false || event.timeMode !== 0 || this.host === null) return;
 
         const present = this.program_events.get(0);
-        const source: ReceiverStreamEvent['source'] = {
+        const source: RuntimeEvent['source'] = {
             event_message_tag: event.eventMessageTag,
         };
         if (present !== undefined) {
@@ -820,19 +811,15 @@ class TLVDataBroadcastingManager implements PlayerManager {
             source.service_id = present.serviceId;
         }
 
-        const value: ReceiverStreamEvent = {
+        // 即時 EMT は同じ版が繰り返し放送されても demuxer からは一度だけ届く。
+        // 起動後やページ遷移後に登録されたリスナーにも、選局中の最新の値を渡す。
+        this.host.setCurrentStreamEvent({
             source,
             message_group_id: event.messageGroupId,
             message_id: event.messageId,
             message_version: event.messageVersion,
             private_data_byte: this.bytesToDomString(event.privateData),
-        };
-        // tlvdemux 0.1.2/libaribhtml5 0.1.3 以后的原生入口。旧版依赖下安全忽略，
-        // 避免把 EMT 当成 URL 或硬编码 40/5；页面注册的 listener 决定后续动作。
-        const host = this.host as AribReceiverHost & {
-            emitStreamEvent?: (stream_event: ReceiverStreamEvent) => void;
-        };
-        host.emitStreamEvent?.(value);
+        });
     };
 
     private readonly handleViewerParticipation = (

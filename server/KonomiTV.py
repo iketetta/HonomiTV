@@ -113,6 +113,9 @@ def main(
 
     # すべてのサードパーティーライブラリの配置をチェック
     for library_name, library_path in LIBRARY_PATH.items():
+        # 旧配布パッケージでも通常放送を利用できるよう、MMT/TLV の変換時に確認する。
+        if library_name == 'tlvdemux':
+            continue
         # x64 の場合、ARM のみの rkmppenc はチェックしない
         if current_arch in ['AMD64', 'x86_64'] and library_name == 'rkmppenc':
             continue

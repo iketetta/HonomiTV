@@ -9,9 +9,23 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal
 
+import anyio
 import psutil
 
-from app.constants import JST
+from app.constants import JST, LIBRARY_PATH
+
+
+TLVDEMUX_UPDATE_MESSAGE = 'tlvdemux is missing. Run "uv run task update-thirdparty" in server/.'
+
+
+async def IsTlvDemuxAvailable() -> bool:
+    """MMT/TLV 変換が必要な操作に限り、同梱の tlvdemux を確認する。"""
+
+    if await anyio.Path(LIBRARY_PATH['tlvdemux']).is_file():
+        return True
+    from app import logging
+    logging.error(TLVDEMUX_UPDATE_MESSAGE)
+    return False
 
 
 def NormalizeToJSTDatetime(value: datetime) -> datetime:
@@ -408,7 +422,20 @@ async def ShutdownProcessPoolExecutor(
         ## terminate() 自体は終了要求の送信だが、プラットフォーム差やプロセス状態確認をイベントループ上で踏まないようにまとめて隔離する
         for worker_process in worker_processes:
             if worker_process.is_alive() is True:
+                # 視聴開始による中断では、ワーカーが起動した FFmpeg などの読み込みも一緒に止める。
+                # 親の終了後は子を追跡できなくなるため、終了要求の前に対象を確定する。
+                children: list[psutil.Process] = []
+                if worker_process.pid is not None:
+                    try:
+                        children = psutil.Process(worker_process.pid).children(recursive=True)
+                    except psutil.NoSuchProcess:
+                        pass
                 worker_process.terminate()
+                for child in children:
+                    try:
+                        child.kill()
+                    except psutil.NoSuchProcess:
+                        pass
 
         # 実行待ちの Future を取り消し、Executor 側の管理スレッドへ終了を通知する
         ## wait=False により、この時点ではワーカープロセスの終了完了を待たない

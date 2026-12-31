@@ -30,6 +30,7 @@ from app.routers import (
     CapturesRouter,
     ChannelsRouter,
     DataBroadcastingRouter,
+    HonoLinkRouter,
     LiveStreamsRouter,
     MaintenanceRouter,
     NiconicoRouter,
@@ -47,6 +48,7 @@ from app.routers import (
     VideoStreamsRouter,
 )
 from app.streams.LiveStream import LiveStream
+from app.utils import HonoLink
 from app.utils.BangumiClient import BangumiClient
 from app.utils.BangumiTokenManager import BangumiTokenManager
 from app.utils.edcb.EDCBTuner import EDCBTuner
@@ -55,6 +57,7 @@ from app.utils.EventLoopBlockDetector import (
     StopEventLoopBlockDetector,
 )
 from app.utils.FastAPITaskUtil import repeat_every
+from app.utils.GGuide import SaveRecordedGGuideImages
 from app.utils.HardwareDevice import InitializeVAAPIHardwareDevices
 from app.utils.JellyfinClient import JellyfinClient
 from app.utils.ServerDiscovery import ServerDiscovery
@@ -98,6 +101,7 @@ app.include_router(BangumiRouter.router)
 app.include_router(TwitterRouter.router)
 app.include_router(BlueskyRouter.router)
 app.include_router(UsersRouter.router)
+app.include_router(HonoLinkRouter.router)
 app.include_router(SettingsRouter.router)
 app.include_router(MaintenanceRouter.router)
 app.include_router(VersionRouter.router)
@@ -256,6 +260,7 @@ async def Startup():
 
     # Linux の DRI render node を起動時に一度だけ検証し、CM 解析で共有する。
     await InitializeVAAPIHardwareDevices()
+    await HonoLink.RestoreBindings(app)
 
     # チャンネル情報を更新
     await Channel.update()
@@ -308,6 +313,12 @@ async def UpdateChannelAndProgram():
     await Channel.updateJikkyoStatus()
     await Program.update(multiprocess=True)
 
+# 予約画面を開いていなくても、録画に対応する Gガイド画像を保存する。
+@app.on_event('startup')
+@repeat_every(seconds=15 * 60, wait_first=30, logger=logging.logger)
+async def UpdateRecordedGGuideImages():
+    await SaveRecordedGGuideImages()
+
 # 30秒に1回、ニコニコ実況関連のステータスを更新する
 @app.on_event('startup')
 @repeat_every(seconds=0.5 * 60, wait_first=0.5 * 60, logger=logging.logger)
@@ -355,6 +366,7 @@ async def Shutdown():
     if cleanup is True:
         return
     cleanup = True
+    await HonoLink.StopAll()
 
     global discovery_transport
     if discovery_transport is not None:
