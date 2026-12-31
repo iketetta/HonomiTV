@@ -17,12 +17,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends aria2 ca-certif
 # サードパーティーライブラリをダウンロード
 ## サードパーティーライブラリは変更が少ないので、先にダウンロード処理を実行してビルドキャッシュを効かせる
 WORKDIR /
-## リリース版用
-# RUN aria2c -x10 https://github.com/tsukumijima/KonomiTV/releases/download/v0.14.1/thirdparty-linux.tar.xz
-# RUN tar xvf thirdparty-linux.tar.xz
-## 開発版 (0.xx.x-dev) 用
-RUN aria2c -x10 https://nightly.link/tsukumijima/KonomiTV/actions/runs/42300249881/thirdparty-linux.tar.xz.zip
-RUN unzip thirdparty-linux.tar.xz.zip && tar xvf thirdparty-linux.tar.xz
+## HonomiTV 用 (MMT/TLV を処理する tlvdemux を含む)
+RUN aria2c -x10 https://github.com/makeding/HonomiTV/releases/download/thirdparty/thirdparty-linux.tar.xz
+RUN tar xvf thirdparty-linux.tar.xz && test -x thirdparty/tlvdemux/tlvdemux.elf
 
 # --------------------------------------------------------------------------------------------------------------
 # クライアントをビルドするステージ
@@ -44,7 +41,7 @@ COPY ./client/ /code/client/
 
 # クライアントをビルド
 # /code/client/dist/ に成果物が作成される
-RUN yarn build
+RUN yarn logo && yarn build
 
 # --------------------------------------------------------------------------------------------------------------
 # メインのステージ
