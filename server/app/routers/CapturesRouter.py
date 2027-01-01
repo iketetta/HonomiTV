@@ -920,11 +920,15 @@ async def CaptureUploadAPI(
 
         # 万が一保存先フォルダが存在しない場合は次の保存先フォルダを探す
         root = anyio.Path(NormalizeCapturePath(upload_folder))
-        if not await root.is_dir():
+        try:
+            if not await root.is_dir():
+                continue
+            disk_usage = await asyncio.to_thread(shutil.disk_usage, str(root))
+        except OSError as ex:
+            logging.warning(f'{root}: Cannot access capture folder.', exc_info=ex)
             continue
 
         # 保存先フォルダの空き容量が 10MB 未満なら、最後のフォルダでなければ次の保存先フォルダを探す
-        disk_usage = await asyncio.to_thread(shutil.disk_usage, str(root))
         if disk_usage.free < 10 * 1024 * 1024 and index < len(upload_folders) - 1:
             continue
 
