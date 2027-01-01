@@ -464,7 +464,10 @@ class Channel(TortoiseModel):
                     ## EPG 由来のチャンネル情報以外からはリモコン番号を取得できないことによる対応
                     epg_service = next(filter(lambda temp: temp['onid'] == channel.network_id and temp['sid'] == channel.service_id, epg_services), None)
 
-                    if epg_service is not None:
+                    # EpgTimerSrv はサービスの拡張情報を取得できなかった場合、リモコン番号を 0 のまま返す
+                    ## ChSet5.txt から取得したリモコン番号を 0 で上書きしてしまうと、別の放送局とチャンネル番号が重複することがある
+                    ## ref: https://github.com/xtne6f/EDCB/blob/0957752a4133d019356235bc30f36cff97add5b3/EpgTimerSrv/EpgTimerSrv/EpgDBManager.cpp#L345-L366
+                    if epg_service is not None and epg_service['remote_control_key_id'] > 0:
                         # EPG 由来のチャンネル情報が取得できていればリモコン番号を取得
                         channel.remocon_id = int(epg_service['remote_control_key_id'])
                     else:
@@ -476,7 +479,7 @@ class Channel(TortoiseModel):
                         ## 地上波の臨時サービスはリモコン番号が取得できないことが多い問題への対応
                         if channel.remocon_id <= 0:
                             for temp in epg_services:
-                                if temp['onid'] == channel.network_id and temp['sid'] != channel.service_id:
+                                if temp['onid'] == channel.network_id and temp['sid'] != channel.service_id and temp['remote_control_key_id'] > 0:
                                     channel.remocon_id = int(temp['remote_control_key_id'])
                                     break
 
