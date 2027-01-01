@@ -194,8 +194,8 @@ class Channel(TortoiseModel):
             # 同じネットワーク ID のサービスのカウント
             same_network_id_counts: dict[int, int] = {}
 
-            # 同じリモコン番号のサービスのカウント
-            same_remocon_id_counts: dict[int, int] = {}
+            # リモコン番号ごとにネットワーク ID と枝番を対応付ける
+            branch_numbers: dict[int, dict[int, int]] = {}
 
             for service in services:
 
@@ -283,7 +283,7 @@ class Channel(TortoiseModel):
                     channel.service_id,
                     channel.remocon_id,
                     same_network_id_counts,
-                    same_remocon_id_counts,
+                    branch_numbers,
                 )
 
                 # 表示用チャンネルID = チャンネルタイプ(小文字)+チャンネル番号
@@ -324,7 +324,7 @@ class Channel(TortoiseModel):
             # 地デジの録画専用チャンネルの枝番を再計算
             await cls.recalculateRecordingOnlyChannelBranchNumbers(
                 same_network_id_counts,
-                same_remocon_id_counts,
+                branch_numbers,
             )
 
 
@@ -384,8 +384,8 @@ class Channel(TortoiseModel):
             # 同じネットワーク ID のサービスのカウント
             same_network_id_counts: dict[int, int] = {}
 
-            # 同じリモコン番号のサービスのカウント
-            same_remocon_id_counts: dict[int, int] = {}
+            # リモコン番号ごとにネットワーク ID と枝番を対応付ける
+            branch_numbers: dict[int, dict[int, int]] = {}
 
             for service in services:
 
@@ -496,7 +496,7 @@ class Channel(TortoiseModel):
                     channel.service_id,
                     channel.remocon_id,
                     same_network_id_counts,
-                    same_remocon_id_counts,
+                    branch_numbers,
                 )
 
                 # 表示用チャンネルID = チャンネルタイプ(小文字)+チャンネル番号
@@ -537,7 +537,7 @@ class Channel(TortoiseModel):
             # 地デジの録画専用チャンネルの枝番を再計算
             await cls.recalculateRecordingOnlyChannelBranchNumbers(
                 same_network_id_counts,
-                same_remocon_id_counts,
+                branch_numbers,
             )
 
 
@@ -545,18 +545,18 @@ class Channel(TortoiseModel):
     async def recalculateRecordingOnlyChannelBranchNumbers(
         cls,
         same_network_id_counts: dict[int, int],
-        same_remocon_id_counts: dict[int, int],
+        branch_numbers: dict[int, dict[int, int]],
     ) -> None:
         """
         地デジの録画専用チャンネルの枝番を再計算する
 
-        視聴可能なチャンネルの更新処理後の枝番カウンタを引き継ぎ、
-        録画ファイルのメタデータにのみ存在するチャンネルが、常に視聴可能なチャンネルの後に続くようにする。
+        視聴可能なチャンネルの更新処理で決めた枝番を引き継ぎ、
+        録画ファイルのメタデータにのみ存在する放送局が、常に視聴可能な放送局の後に続くようにする。
         UNIQUE 制約を回避するため、2段階で更新を行う。
 
         Args:
             same_network_id_counts (dict[int, int]): 視聴可能なチャンネルの更新処理後の同一 NID カウンタ
-            same_remocon_id_counts (dict[int, int]): 視聴可能なチャンネルの更新処理後の同一リモコン番号カウンタ
+            branch_numbers (dict[int, dict[int, int]]): 視聴可能なチャンネルのリモコン番号ごとにネットワーク ID と枝番を対応付けた辞書
         """
 
         # Step 1: 今回の更新で新たに録画専用になったチャンネルの display_channel_id も一時値に変更
@@ -590,7 +590,7 @@ class Channel(TortoiseModel):
                 channel.service_id,
                 channel.remocon_id,
                 same_network_id_counts,
-                same_remocon_id_counts,
+                branch_numbers,
             )
             new_display_channel_id = channel.type.lower() + new_channel_number
             channel.channel_number = new_channel_number

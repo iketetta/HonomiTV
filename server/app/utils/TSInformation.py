@@ -533,7 +533,7 @@ class TSInformation:
         service_id: int,
         remocon_id: int,
         same_network_id_counts: dict[int, int] | None = None,
-        same_remocon_id_counts: dict[int, int] | None = None,
+        branch_numbers: dict[int, dict[int, int]] | None = None,
     ) -> str:
         """
         チャンネルの3桁チャンネル番号を算出する (ex: 011, 031-1, 211)
@@ -544,7 +544,7 @@ class TSInformation:
             service_id (int): サービス ID
             remocon_id (int): リモコン番号
             same_network_id_counts (dict[int, int] | None): 同じネットワーク ID のサービスのカウント
-            same_remocon_id_counts (dict[int, int] | None): 同じリモコン番号のサービスのカウント
+            branch_numbers (dict[int, dict[int, int]] | None): リモコン番号ごとにネットワーク ID と枝番を対応付けた辞書
 
         Returns:
             str: 算出されたチャンネル番号
@@ -557,24 +557,20 @@ class TSInformation:
         channel_number = str(service_id).zfill(3)
 
         # 地デジ: リモコン番号からチャンネル番号を算出する (枝番処理も行う)
-        if type == 'GR' and same_remocon_id_counts is not None and same_network_id_counts is not None:
+        if type == 'GR' and branch_numbers is not None and same_network_id_counts is not None:
 
-            # 同じリモコン番号のサービスのカウントを定義
-            if remocon_id not in same_remocon_id_counts:  # まだキーが存在しないとき
-                # 011(-0), 011-1, 011-2 のように枝番をつけるため、ネットワーク ID とは異なり -1 を基点とする
-                same_remocon_id_counts[remocon_id] = -1
-
-            # 同じネットワーク内にある最初のサービスのときだけ、同じリモコン番号のサービスのカウントを追加
-            # これをやらないと、サブチャンネルまで枝番処理の対象になってしまう
-            if same_network_id_counts[network_id] == 1:
-                same_remocon_id_counts[remocon_id] += 1
+            # 同じリモコン番号の放送局を数え、最初のサービスで決めた枝番をネットワーク ID ごとに保持する
+            ## 放送局ごとに 011, 011-1, 011-2 のように枝番を付け、サブチャンネルにも同じ枝番を付ける
+            ## 録画専用のサブチャンネルは別の放送局の処理後に採番するため、最後に割り当てた枝番を使うと別の放送局と重複してしまう
+            network_branch_numbers = branch_numbers.setdefault(remocon_id, {})
+            branch_number = network_branch_numbers.setdefault(network_id, len(network_branch_numbers))
 
             # 上2桁はリモコン番号から、下1桁は同じネットワーク内にあるサービスのカウント
             channel_number = str(remocon_id).zfill(2) + str(same_network_id_counts[network_id])
 
             # 同じリモコン番号のサービスが複数ある場合、枝番をつける
-            if same_remocon_id_counts[remocon_id] > 0:
-                channel_number += '-' + str(same_remocon_id_counts[remocon_id])
+            if branch_number > 0:
+                channel_number += '-' + str(branch_number)
 
         # 地デジ (録画番組向け): リモコン番号からチャンネル番号を算出する (枝番処理も行うが、DB アクセスが発生する)
         elif type == 'GR':

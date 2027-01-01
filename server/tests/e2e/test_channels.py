@@ -43,10 +43,10 @@ async def test_update_channels__conflicting_display_channel_id(
     backend: str,
 ) -> None:
     """
-    更新中に別の放送局とチャンネル番号が重複しても、更新前のチャンネル ID で同じ放送局を選局できる
+    サブチャンネルだけ別の放送局とリモコン番号が重複する場合も、枝番で両局を区別できる
     """
 
-    # NHK総合2と Eテレ2に同じ番号が割り当てられるよう、Eテレ2だけリモコン番号を 1 に変更する
+    # NHK総合2と Eテレ2のリモコン番号が重複するよう、Eテレ2だけリモコン番号を 1 に変更する
     async with transactions.in_transaction() as transaction:
         monkeypatch.setattr(FAKE_EDCB, 'chset5', (
             'NHK総合1\tNHK\t32736\t32736\t1024\t1\t0\t1\t1\t1\n'
@@ -66,9 +66,41 @@ async def test_update_channels__conflicting_display_channel_id(
             ])
 
         await Channel.update()
-        response = await client.get('/api/channels/gr022')
+        response = await client.get('/api/channels/gr012')
+        assert response.status_code == 200, response.text
+        assert response.json()['id'] == 'NID32736-SID1025'
+        response = await client.get('/api/channels/gr012-1')
         assert response.status_code == 200, response.text
         assert response.json()['id'] == 'NID32737-SID1033'
+        await transaction.rollback()
+
+
+@pytest.mark.parametrize('backend', ['EDCB', 'Mirakurun'])
+async def test_update_channels__failed_update_preserves_channel_ids(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    backend: str,
+) -> None:
+    """
+    地デジのチャンネル ID の保存に失敗しても、更新前の ID で選局できる
+    """
+
+    monkeypatch.setattr(Config().general, 'backend', backend)
+    monkeypatch.setattr(FAKE_EDCB, 'chset5', (
+        'NHK総合1\tNHK\t32736\t32736\t1024\t1\t0\t1\t1\t1\n'
+        'NHK総合2\tNHK\t32736\t32736\t1025\t1\t0\t1\t1\t1\n'
+    ).encode('cp932'))
+    async with transactions.in_transaction() as transaction:
+        # 一時値への退避後、正式なチャンネル ID を保存するときだけ SQLite の制約違反を発生させる
+        await transaction.execute_query("""
+            CREATE TEMP TRIGGER reject_channel_update BEFORE UPDATE ON channels
+            WHEN NEW.display_channel_id = 'gr012'
+            BEGIN SELECT RAISE(ABORT, 'Channel update failed'); END
+        """)
+        await Channel.update()
+        response = await client.get('/api/channels/gr012')
+        assert response.status_code == 200, response.text
+        assert response.json()['id'] == 'NID32736-SID1025'
         await transaction.rollback()
 
 
@@ -92,4 +124,41 @@ async def test_update_channels__recording_only_channel_uses_previous_number(clie
         assert response.status_code == 200, response.text
         assert response.json()['id'] == 'NID32736-SID1024'
         assert await Channel.get(id='NID32737-SID1032').values_list('display_channel_id', flat=True) == 'gr021-1'
+        await transaction.rollback()
+
+
+@pytest.mark.parametrize('backend', ['EDCB', 'Mirakurun'])
+async def test_update_channels__recording_only_subchannel_keeps_network_branch(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    backend: str,
+) -> None:
+    """
+    同じリモコン番号の別の放送局を受信しても、録画専用のサブチャンネルには同じ放送局の枝番が付く
+    """
+
+    async with transactions.in_transaction() as transaction:
+        await Channel.filter(id='NID32736-SID1025').update(is_watchable=False)
+        await Channel.filter(id='NID4-SID101').update(name='変更前')
+        monkeypatch.setattr(Config().general, 'backend', backend)
+        if backend == 'EDCB':
+            monkeypatch.setattr(FAKE_EDCB, 'chset5', (
+                'NHK総合1\tNHK\t32736\t32736\t1024\t1\t0\t1\t1\t1\n'
+                '他局1\t他局\t32737\t32737\t1032\t1\t0\t1\t1\t1\n'
+                '他局2\t他局\t32737\t32737\t1033\t1\t0\t1\t1\t1\n'
+                'NHK BS\tNHK\t4\t16625\t101\t1\t0\t1\t1\t1\n'
+            ).encode('cp932'))
+        else:
+            monkeypatch.setattr(FAKE_MIRAKURUN, 'SERVICES', [
+                *[service for service in FAKE_MIRAKURUN.SERVICES if service['serviceId'] != 1025],
+                {'networkId': 32737, 'serviceId': 1032, 'name': '他局1', 'type': 1, 'remoteControlKeyId': 1},
+                {'networkId': 32737, 'serviceId': 1033, 'name': '他局2', 'type': 1, 'remoteControlKeyId': 1},
+            ])
+
+        await Channel.update()
+        assert (await Channel.get(id='NID4-SID101')).name == 'NHK BS'
+        assert (await Channel.get(id='NID32736-SID1025')).display_channel_id == 'gr012'
+        response = await client.get('/api/channels/gr012-1')
+        assert response.status_code == 200, response.text
+        assert response.json()['id'] == 'NID32737-SID1033'
         await transaction.rollback()
