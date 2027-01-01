@@ -32,6 +32,7 @@ from tortoise.backends.base.client import BaseDBAsyncClient
 from tortoise.exceptions import IntegrityError, OperationalError
 from tortoise.expressions import Q
 from watchfiles import Change, awatch
+from watchfiles._rust_notify import WatchfilesRustInternalError
 
 from app import logging, schemas
 from app.config import Config
@@ -345,6 +346,9 @@ class CaptureScanTask:
 
     # ネットワークドライブで同時に読み込むキャプチャの数 (ローカルのドライブは常に1つずつ読み込む)
     NETWORK_DRIVE_CONCURRENCY: ClassVar[int] = 4
+
+    # 保存先の再接続を確認する間隔 (秒)
+    FOLDER_CHECK_INTERVAL_SECONDS: ClassVar[int] = 30
 
     # 一括スキャンで1度に一覧から取り出して処理するファイルの数
     SCAN_CHUNK_SIZE: ClassVar[int] = 2000
@@ -1346,13 +1350,22 @@ class CaptureScanTask:
         # 保存先を、変更通知で監視するものと、設定した間隔で一括スキャンするものに分ける
         ## Linux のネットワーク上のファイルシステムでは、ほかの機械からの変更が inotify に届かない
         ## Windows は SMB 越しでも変更通知が届くので、すべて変更通知で監視する
-        local_roots: list[str] = []
-        network_roots: list[str] = []
-        if psutil.LINUX:
+        network_roots: set[str] = set()
+
+        async def IsNetworkRoot(root: str) -> bool:
+            """
+            保存先がネットワーク上にあるか、配下にネットワークドライブがあるかを確認する
+
+            Args:
+                root (str): 保存先のパス
+
+            Returns:
+                bool: OS の変更通知が届かない保存先なら True
+            """
+
+            if not psutil.LINUX:
+                return False
             partitions = await asyncio.to_thread(psutil.disk_partitions, all=True)
-        else:
-            partitions = []
-        for root in roots:
             is_network = False
             deepest_mountpoint = ''
             # シンボリックリンクで設定された保存先は、リンクの先のマウントで判定する (保存先のパス自体はリンクのまま使う)
@@ -1372,23 +1385,21 @@ class CaptureScanTask:
                     is_network = True
                     break
 
-            if is_network is True:
-                network_roots.append(root)
-            else:
-                local_roots.append(root)
+            return is_network
 
         async def Watch() -> None:
             """
-            ローカルの保存先の変更を監視し、追加・変更された画像を登録する
+            保存先の接続状態とローカルの画像の変更を監視する
             """
 
-            if len(local_roots) == 0:
+            if len(roots) == 0:
                 return
 
             # 消えたファイルを確定するために始めた一括スキャンのタスク (終わるまで参照を持っておく)
             scan_tasks: set[asyncio.Task[None]] = set()
             # まだ一括スキャンを始めていない、待っている間のタスク (同じ変化のために何度も一括スキャンしないよう、1つだけ持つ)
             waiting_scan_task: asyncio.Task[None] | None = None
+            pending_roots: set[str] = set()
 
             async def ScanAfterCurrent() -> None:
                 """
@@ -1400,19 +1411,34 @@ class CaptureScanTask:
                 while self.scan_lock.locked():
                     await asyncio.sleep(1)
                 waiting_scan_task = None
+                folders = list(pending_roots)
+                pending_roots.clear()
                 try:
-                    await self.runBatchScan(local_roots)
+                    await self.runBatchScan(folders)
                 except HTTPException:
                     # 待っている間に別の一括スキャンが始まったときは、変化のあとに始まったその一括スキャンに任せる
                     pass
+
+            def ScheduleScan(folders: set[str]) -> None:
+                """
+                実行中のスキャンが終わるまでに変化した保存先をまとめて走査する
+
+                Args:
+                    folders (set[str]): 走査する保存先
+                """
+
+                nonlocal waiting_scan_task
+                pending_roots.update(folders)
+                if waiting_scan_task is None:
+                    waiting_scan_task = asyncio.create_task(ScanAfterCurrent())
+                    scan_tasks.add(waiting_scan_task)
+                    waiting_scan_task.add_done_callback(scan_tasks.discard)
 
             async def WatchRoot(root: str) -> None:
                 """
                 保存先を1つ監視する
                 保存先が見えなくなったときは、この保存先だけを再試行し、ほかの保存先の監視を続ける
                 """
-
-                nonlocal waiting_scan_task
 
                 def IsWatchTarget(change: Change, path: str) -> bool:
                     """
@@ -1435,22 +1461,44 @@ class CaptureScanTask:
                 # 監視が止まったあとで、保存先が見えるようになったら一括スキャンするか
                 ## awatch() を作り直しても、止まっている間に増えた画像は通知されないため、一括スキャンで取りこぼしを回収する
                 needs_scan_on_resume = False
+                folder = anyio.Path(root)
+                loop = asyncio.get_running_loop()
                 while True:
                     try:
-                        if needs_scan_on_resume is True and await anyio.Path(root).is_dir():
-                            needs_scan_on_resume = False
-                            if waiting_scan_task is None:
-                                waiting_scan_task = asyncio.create_task(ScanAfterCurrent())
-                                scan_tasks.add(waiting_scan_task)
-                                waiting_scan_task.add_done_callback(scan_tasks.discard)
+                        identity = await folder.stat()
+                        if await IsNetworkRoot(root):
+                            network_roots.add(root)
+                            if needs_scan_on_resume:
+                                ScheduleScan({root})
+                            while True:
+                                await asyncio.sleep(self.FOLDER_CHECK_INTERVAL_SECONDS)
+                                if not os.path.samestat(identity, await folder.stat()):
+                                    break
+                            needs_scan_on_resume = True
+                            continue
+                        network_roots.discard(root)
+                        next_check = loop.time() + self.FOLDER_CHECK_INTERVAL_SECONDS
                         # 保存先の中の権限がなくて読めないフォルダ (lost+found など) は、一括スキャンと同じく監視の対象から外す
-                        ## 外さないと Linux では監視を始められず、5秒ごとの再試行のたびに一括スキャンを繰り返してしまう
+                        ## 外さないと Linux では監視を始められず、再試行のたびに一括スキャンを繰り返してしまう
                         async for changes in awatch(
                             root,
                             force_polling = False,
                             watch_filter = IsWatchTarget,
                             ignore_permission_denied = True,
+                            yield_on_timeout = True,
+                            rust_timeout = 1000,
                         ):
+                            # マウント先に空のフォルダが残る場合も、接続前後で監視対象が変わったことを検知する
+                            if loop.time() >= next_check:
+                                if not os.path.samestat(identity, await folder.stat()):
+                                    needs_scan_on_resume = True
+                                    break
+                                next_check = loop.time() + self.FOLDER_CHECK_INTERVAL_SECONDS
+                            if needs_scan_on_resume:
+                                needs_scan_on_resume = False
+                                ScheduleScan({root})
+                            if not changes:
+                                continue
 
                             # 追加・変更された画像を登録する
                             for change, path in changes:
@@ -1516,10 +1564,8 @@ class CaptureScanTask:
                                     if await anyio.Path(path).is_dir():
                                         needs_scan = True
                                         break
-                            if needs_scan is True and waiting_scan_task is None:
-                                waiting_scan_task = asyncio.create_task(ScanAfterCurrent())
-                                scan_tasks.add(waiting_scan_task)
-                                waiting_scan_task.add_done_callback(scan_tasks.discard)
+                            if needs_scan:
+                                ScheduleScan(set(roots) - network_roots)
 
                             # 保存先そのものが消えたり移されたりしたときは、同じパスに作り直されても通知が届かなくなるため、監視を作り直す
                             ## 作り直すまでの間に置かれた画像は、保存先が見えるようになってからの一括スキャンで登録する
@@ -1533,16 +1579,24 @@ class CaptureScanTask:
                                 needs_scan_on_resume = True
                                 break
 
-                    except OSError as ex:
-                        logging.warning(f'{root}: Capture watcher failed; retrying.', exc_info=ex)
+                    except* (OSError, WatchfilesRustInternalError) as errors:
+                        network_roots.discard(root)
+                        if not needs_scan_on_resume:
+                            logging.warning(f'{root}: Capture watcher failed; retrying. ({errors.exceptions[0]})')
                         needs_scan_on_resume = True
-                        await asyncio.sleep(5)
+                        await asyncio.sleep(self.FOLDER_CHECK_INTERVAL_SECONDS)
 
             # 保存先ごとに監視する (まとめて監視すると、1つの保存先が見えないだけで、すべての保存先の監視が止まるため)
             ## 監視を止めるときは、監視から始めた一括スキャンも一緒に止め、DB を閉じたあとまで走査が続かないようにする
+            # 録画フォルダと同様に、awatch() が通知を待つ間に使うワーカースレッドの枠を確保する
+            limiter = anyio.to_thread.current_default_thread_limiter()
+            limiter.total_tokens += len(roots)
             try:
-                await asyncio.gather(*(WatchRoot(root) for root in local_roots))
+                async with asyncio.TaskGroup() as watchers:
+                    for root in roots:
+                        watchers.create_task(WatchRoot(root))
             finally:
+                limiter.total_tokens -= len(roots)
                 for scan_task in scan_tasks:
                     scan_task.cancel()
 
@@ -1552,13 +1606,13 @@ class CaptureScanTask:
             """
 
             interval = Config().capture.upload_folders_polling_interval
-            if len(network_roots) == 0 or interval == 0:
+            if not psutil.LINUX or interval == 0:
                 return
 
             # ローカルの保存先と併用していても、すべての保存先を走査した一括スキャンにして、期限による削除まで行う
             while True:
                 await asyncio.sleep(interval * 60)
-                if not self.scan_lock.locked():
+                if network_roots and not self.scan_lock.locked():
                     await self.runBatchScan()
 
         async with asyncio.TaskGroup() as group:
