@@ -25,6 +25,9 @@ VERSION = '0.15.0-dev'
 ## KonomiTV は日本向けのアプリケーションのため、日時は JST で統一して扱う
 JST = ZoneInfo('Asia/Tokyo')
 
+# 録画やコピーが完了したと判断するまでの無更新時間 (秒)
+RECORDING_COMPLETE_SECONDS = 15
+
 # ベースディレクトリ
 BASE_DIR = Path(__file__).resolve().parent.parent
 

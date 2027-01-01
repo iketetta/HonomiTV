@@ -12,7 +12,7 @@ from biim.mpeg2ts import ts
 from pydantic import BaseModel, field_validator
 from rich import print
 
-from app import logging, schemas
+from app import constants, logging, schemas
 from app.config import Config, LoadConfig
 from app.constants import JST, LIBRARY_PATH
 from app.metadata.TSInfoAnalyzer import TSInfoAnalyzer
@@ -568,8 +568,9 @@ class MetadataAnalyzer:
             if recorded_program is not None:
                 logging.debug(f'{self.recorded_file_path}: MPEG-TS SDT/EIT analysis completed.')
             else:
-                # 取得失敗時、最終更新日時が現在時刻から30秒以内ならまだ録画中の可能性が高いので、None を返し DB には保存しない
-                if (now - recorded_video.file_modified_at).total_seconds() < 30:
+                # 録画中は番組情報が揃うまで DB への登録を見送る
+                ## 完了確認で追跡を終えたあとに登録を見送ると、番組情報を含まない TS が次の一括スキャンまで一覧に表示されなくなってしまう
+                if (now - recorded_video.file_modified_at).total_seconds() < constants.RECORDING_COMPLETE_SECONDS:
                     logging.warning(f'{self.recorded_file_path}: MPEG-TS SDT/EIT analysis failed. (still recording?)')
                     return None
         else:

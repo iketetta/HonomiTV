@@ -16,7 +16,7 @@ from tortoise import transactions
 from tortoise.exceptions import IntegrityError
 from watchfiles import Change, awatch
 
-from app import logging, schemas
+from app import constants, logging, schemas
 from app.config import Config
 from app.constants import JST, PROCESS_POOL_CONTEXT, THUMBNAILS_DIR
 from app.metadata.CMSectionsDetector import CMSectionsDetector
@@ -48,6 +48,8 @@ class FileRecordingInfo:
     # 解析失敗後も完了確認に必要な追跡状態を保持し、processRecordedFile() は録画中の再解析を抑止する
     # __checkRecordingCompletion() が追跡状態を削除してから再解析を呼ぶことで、完了後の再試行は一度だけになる
     is_retry_analysis_after_completion: bool = False
+    # コピーの最後に更新日時がコピー元の値に戻っても、直前まで書き込みが続いていれば完了扱いにしない
+    last_size_changed_at: datetime | None = None
 
 
 @dataclass(slots=True)
@@ -100,9 +102,6 @@ class RecordedScanTask:
 
     # 録画中ファイルの更新イベントを間引く間隔 (ログ出力用) (秒)
     UPDATE_THROTTLE_SECONDS: ClassVar[int] = 30
-
-    # 録画完了と判断するまでの無更新時間 (秒)
-    RECORDING_COMPLETE_SECONDS: ClassVar[int] = 15
 
     # 録画中と判断する最大の経過時間 (秒)
     RECORDING_MAX_AGE_SECONDS: ClassVar[int] = 300  # 5分
@@ -1003,7 +1002,7 @@ class RecordedScanTask:
                 # 録画中のファイルとして処理
                 ## 他ドライブからファイルコピー中のファイルも、実際の録画処理より高速に書き込まれるだけで随時書き込まれることに変わりはないので、
                 ## 録画中として判断されることがある（その場合、ファイルコピーが完了した段階で「録画完了」扱いとなる）
-                if is_recording or (now - file_modified_at).total_seconds() < self.RECORDING_COMPLETE_SECONDS:
+                if is_recording or (now - file_modified_at).total_seconds() < constants.RECORDING_COMPLETE_SECONDS:
                     # status を Recording に設定
                     recorded_program.recorded_video.status = 'Recording'
                     # 状態を更新
@@ -1012,6 +1011,7 @@ class RecordedScanTask:
                         last_checked = now,
                         file_size = file_size,
                         mtime_continuous_start_at = file_modified_at,  # 初回は必ず mtime_continuous_start_at を設定
+                        last_size_changed_at = now if is_recording else None,
                     )
                     logging.debug(f'{file_path}: This file is recording or copying. (duration {recorded_program.recorded_video.duration:.1f}s >= {self.MINIMUM_RECORDING_SECONDS}s)')
                 else:
@@ -1862,6 +1862,7 @@ class RecordedScanTask:
 
                 # ファイルサイズが変化している場合は継続更新判定をリセット
                 if file_size != last_size:
+                    recording_info.last_size_changed_at = now
                     mtime_continuous_start_at = None
                     if not throttle_event:
                         logging.debug(f'{file_path}: File size changed.')
@@ -2045,7 +2046,7 @@ class RecordedScanTask:
     async def __checkRecordingCompletion(self) -> None:
         """
         録画 (またはファイルコピー) の完了状態を定期的にチェックする
-        - 30秒間ファイルの更新がない場合に録画完了 (またはファイルコピー完了) と判断
+        - 更新日時とファイルサイズが一定時間変わらなければ録画完了 (またはファイルコピー完了) と判断
         - 完了したファイルは再度メタデータを解析して DB に保存
         """
 
@@ -2055,7 +2056,7 @@ class RecordedScanTask:
                 completed_files: list[anyio.Path] = []
 
                 # 録画中ファイルをチェック
-                for file_path, recording_info in self._recording_files.items():
+                for file_path, recording_info in list(self._recording_files.items()):
                     try:
                         # ファイルの現在の状態を取得
                         stat = await file_path.stat()
@@ -2068,11 +2069,12 @@ class RecordedScanTask:
                         if current_size != recording_info.file_size:
                             recording_info.file_size = current_size
                             recording_info.last_modified = current_modified
+                            recording_info.last_size_changed_at = now
                             continue
 
                         # RECORDING_COMPLETE_SECONDS 秒以上更新がなく、かつファイルサイズが変化していない場合は録画完了と判断
-                        if ((now - current_modified).total_seconds() >= self.RECORDING_COMPLETE_SECONDS and
-                            current_size == recording_info.file_size):
+                        last_update = max(current_modified, recording_info.last_size_changed_at or current_modified)
+                        if (now - last_update).total_seconds() >= constants.RECORDING_COMPLETE_SECONDS:
                             completed_files.append(file_path)
                     except FileNotFoundError:
                         # ファイルが削除された場合は記録から削除

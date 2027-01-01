@@ -13,6 +13,7 @@ import anyio
 import httpx2 as httpx
 import pytest
 
+from app import constants
 from app.constants import JST, THUMBNAILS_DIR
 from app.metadata.RecordedScanTask import RecordedScanTask
 from app.models.RecordedVideo import RecordedVideo
@@ -362,7 +363,7 @@ async def test_recorded_file_copied__copy_paused_halfway(
     """
 
     # 書き込みが止まってから録画の完了とみなすまでの時間を短くする
-    monkeypatch.setattr(RecordedScanTask, 'RECORDING_COMPLETE_SECONDS', 2)
+    monkeypatch.setattr(constants, 'RECORDING_COMPLETE_SECONDS', 2)
 
     await WaitForStartupScan(client)
     recorded_at = datetime(2019, 8, 18, 20, 45, tzinfo=JST)
@@ -519,3 +520,47 @@ async def test_recorded_folder_moved_outside__hides_records(client: httpx.AsyncC
 
     (moved_out_folder / recorded_path.name).unlink()
     moved_out_folder.rmdir()
+
+
+async def test_recorded_file_without_si__registered_after_copy(
+    client: httpx.AsyncClient,
+    recorded_folder: Path,
+) -> None:
+    """
+    放送の番組情報を含まない TS も、コピーが終われば一括スキャンなしでファイル名をタイトルにして登録される
+    """
+
+    await WaitForStartupScan(client)
+    # 放送の映像と音声だけを再多重化し、番組情報のない TS を生成する
+    source = FIXTURES_DIR / 'recorded' / 'terrestrial-tsreplace-h264.ts'
+    process = await asyncio.create_subprocess_exec(
+        constants.LIBRARY_PATH['FFmpeg'], '-v', 'error', '-i', str(source),
+        '-map', '0:v:0', '-map', '0:a:0', '-c', 'copy', '-f', 'mpegts', 'pipe:1',
+        stdout=asyncio.subprocess.PIPE,
+    )
+    data, _ = await process.communicate()
+    assert process.returncode == 0
+
+    path = recorded_folder / '変換済み.ts'
+    staging_path = anyio.Path(recorded_folder.parent / path.name)
+    await staging_path.write_bytes(data)
+    modified_at = datetime.now(tz=JST).timestamp() - constants.RECORDING_COMPLETE_SECONDS - 1
+    await asyncio.to_thread(os.utime, staging_path, (modified_at, modified_at))
+    await staging_path.rename(path)
+    program = await WaitUntil(lambda: GetRecordedProgramByPath(client, path))
+    assert program['title'] == '変換済み'
+    assert program['recorded_video']['status'] == 'Recorded'
+    assert program['recorded_video']['file_size'] == len(data)
+
+    async def HasThumbnail() -> bool:
+        """
+        Returns:
+            bool: コピー完了後にサムネイルが生成されたかどうか
+        """
+
+        response = await client.get(f'/api/videos/{program["id"]}')
+        return response.json()['recorded_video']['thumbnail_info'] is not None
+
+    await WaitUntil(HasThumbnail)
+    await anyio.Path(path).unlink()
+    await WaitUntil(lambda: IsRecordedProgramGone(client, path))
