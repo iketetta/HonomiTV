@@ -237,6 +237,20 @@ class Settings {
     }
 
     /**
+     * 録画とキャプチャの保存先へのアクセスを確認する
+     * @param folders 保存先の絶対パス
+     * @return アクセスできない保存先ごとの警告 (確認に失敗した場合は null)
+     */
+    static async fetchFolderWarnings(folders: string[]): Promise<Record<string, string> | null> {
+        const response = await APIClient.post<Record<string, string>>('/settings/server/folder-warnings', folders);
+        if (response.type === 'error') {
+            APIClient.showGenericError(response, '保存先フォルダへのアクセスを確認できませんでした。');
+            return null;
+        }
+        return response.data;
+    }
+
+    /**
      * サーバー設定を更新する
      * @param settings サーバー設定
      * @return 成功した場合は true
