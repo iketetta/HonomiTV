@@ -115,8 +115,31 @@ class Channel(TortoiseModel):
                 await cls.updateFromEDCB()
         except Exception as ex:
             logging.error('Failed to update channels:', exc_info=ex)
+            return
 
         logging.info(f'Channels update complete. ({round(time.time() - timestamp, 3)} sec)')
+
+
+    @classmethod
+    async def temporarilyRenameTerrestrialChannels(cls, watchable_channels: dict[str, Channel]) -> None:
+        """
+        地デジの枝番を振り直す前に、録画専用チャンネルも含めて表示用チャンネル ID を退避する
+
+        Args:
+            watchable_channels (dict[str, Channel]): 更新前の視聴可能なチャンネル
+        """
+
+        # 優先エリア設定の変更により display_channel_id（枝番）が変わる可能性があるので、
+        # UNIQUE 制約の衝突を回避するため、地デジチャンネルの display_channel_id を一時値に変更する
+        # この処理を行わないと、優先エリア設定を変更してサーバーを再起動しても枝番が更新されない
+        ## 録画専用チャンネルが使用していた番号を視聴可能なチャンネルに割り当てる場合もあるため、先に両方を退避する
+        recording_only_channels = await cls.filter(is_watchable=False, type='GR')
+        for channel in [*watchable_channels.values(), *recording_only_channels]:
+            if channel.type == 'GR':
+                temp_display_channel_id = f'_temp_{channel.id}'
+                if channel.display_channel_id != temp_display_channel_id:
+                    channel.display_channel_id = temp_display_channel_id
+                    await channel.save()
 
 
     @classmethod
@@ -166,15 +189,7 @@ class Channel(TortoiseModel):
                 return (1, base_key)  # それ以外は後
             services.sort(key=sort_key)
 
-            # 優先エリア設定の変更により display_channel_id（枝番）が変わる可能性があるため、
-            # UNIQUE 制約の衝突を回避するために、地デジチャンネルの display_channel_id を一時値に変更する
-            # この処理をしないと、優先エリア設定を変更してサーバーを再起動しても枝番が更新されない
-            for channel in duplicate_channels.values():
-                if channel.type == 'GR':
-                    temp_display_channel_id = f'_temp_{channel.id}'
-                    if channel.display_channel_id != temp_display_channel_id:
-                        channel.display_channel_id = temp_display_channel_id
-                        await channel.save()
+            await cls.temporarilyRenameTerrestrialChannels(duplicate_channels)
 
             # 同じネットワーク ID のサービスのカウント
             same_network_id_counts: dict[int, int] = {}
@@ -206,19 +221,15 @@ class Channel(TortoiseModel):
                     # 既に登録されているが、現在は is_watchable = False (録画番組のメタデータのみでライブで視聴不可) なチャンネル情報がある可能性もある
                     # その場合は is_watchable = True (ライブで視聴可能) なチャンネル情報として更新する
                     ## 録画番組更新とのタイミングの関係でごく稀に発生しうる問題への対応
-                    unwatchable_channel = await Channel.filter(id=channel_id, is_watchable=False).first()
-                    if unwatchable_channel is not None:
+                    duplicate_channel = await Channel.filter(id=channel_id, is_watchable=False).first()
+                    if duplicate_channel is not None:
                         ## すでに閉局済みの BS チャンネルだった場合、既に同じチャンネルの is_watchable = False な
                         ## チャンネル情報が存在することになるので、以降の処理を全てスキップ
-                        if unwatchable_channel.type == 'BS' and unwatchable_channel.service_id in ALREADY_CLOSED_BS_SERVICE_IDS:
+                        if duplicate_channel.type == 'BS' and duplicate_channel.service_id in ALREADY_CLOSED_BS_SERVICE_IDS:
                             continue
-                        channel = unwatchable_channel
-                        channel.is_watchable = True
-                        logging.warning(f'Channel: {channel.name} ({channel.id}) is already registered but is_watchable = False.')
-                    else:
-                        channel = Channel()
-                else:
-                    channel = duplicate_channel
+                        duplicate_channel.is_watchable = True
+                        logging.warning(f'Channel: {duplicate_channel.name} ({duplicate_channel.id}) is already registered but is_watchable = False.')
+                channel = duplicate_channel if duplicate_channel is not None else Channel()
 
                 # 取得してきた値を設定
                 channel.id = channel_id
@@ -284,8 +295,11 @@ class Channel(TortoiseModel):
                 # レコードを保存する
                 try:
                     await channel.save()
-                # 既に登録されているチャンネルならスキップ
                 except IntegrityError:
+                    # 退避した ID がそのまま DB に残らないよう、既存の地デジチャンネルの更新に失敗した場合はロールバックする
+                    if duplicate_channel is not None and channel.type == 'GR':
+                        raise
+                    # 既に登録されているチャンネルならスキップ
                     logging.warning(f'Channel: {channel.name} ({channel.id}) is already registered.')
 
             # 不要なチャンネル情報を削除する
@@ -357,15 +371,7 @@ class Channel(TortoiseModel):
                     return (1, base_key)  # それ以外は後
                 services.sort(key=sort_key)
 
-                # 優先エリア設定の変更により display_channel_id（枝番）が変わる可能性があるため、
-                # UNIQUE 制約の衝突を回避するために、地デジチャンネルの display_channel_id を一時値に変更する
-                # この処理をしないと、優先エリア設定を変更してサーバーを再起動しても枝番が更新されない
-                for channel in duplicate_channels.values():
-                    if channel.type == 'GR':
-                        temp_display_channel_id = f'_temp_{channel.id}'
-                        if channel.display_channel_id != temp_display_channel_id:
-                            channel.display_channel_id = temp_display_channel_id
-                            await channel.save()
+                await cls.temporarilyRenameTerrestrialChannels(duplicate_channels)
             else:
                 logging.error('Failed to get channels from EDCB.')
                 raise Exception('Failed to get channels from EDCB.')
@@ -405,19 +411,15 @@ class Channel(TortoiseModel):
                     # 既に登録されているが、現在は is_watchable = False (録画番組のメタデータのみでライブで視聴不可) なチャンネル情報がある可能性もある
                     # その場合は is_watchable = True (ライブで視聴可能) なチャンネル情報として更新する
                     ## 録画番組更新とのタイミングの関係でごく稀に発生しうる問題への対応
-                    unwatchable_channel = await Channel.filter(id=channel_id, is_watchable=False).first()
-                    if unwatchable_channel is not None:
+                    duplicate_channel = await Channel.filter(id=channel_id, is_watchable=False).first()
+                    if duplicate_channel is not None:
                         ## すでに閉局済みの BS チャンネルだった場合、既に同じチャンネルの is_watchable = False な
                         ## チャンネル情報が存在することになるので、以降の処理を全てスキップ
-                        if unwatchable_channel.type == 'BS' and unwatchable_channel.service_id in ALREADY_CLOSED_BS_SERVICE_IDS:
+                        if duplicate_channel.type == 'BS' and duplicate_channel.service_id in ALREADY_CLOSED_BS_SERVICE_IDS:
                             continue
-                        channel = unwatchable_channel
-                        channel.is_watchable = True
-                        logging.warning(f'Channel: {channel.name} ({channel.id}) is already registered but is_watchable = False.')
-                    else:
-                        channel = Channel()
-                else:
-                    channel = duplicate_channel
+                        duplicate_channel.is_watchable = True
+                        logging.warning(f'Channel: {duplicate_channel.name} ({duplicate_channel.id}) is already registered but is_watchable = False.')
+                channel = duplicate_channel if duplicate_channel is not None else Channel()
 
                 # 取得してきた値を設定
                 channel.id = channel_id
@@ -506,8 +508,11 @@ class Channel(TortoiseModel):
                 # レコードを保存する
                 try:
                     await channel.save()
-                # 既に登録されているチャンネルならスキップ
                 except IntegrityError:
+                    # 退避した ID がそのまま DB に残らないよう、既存の地デジチャンネルの更新に失敗した場合はロールバックする
+                    if duplicate_channel is not None and channel.type == 'GR':
+                        raise
+                    # 既に登録されているチャンネルならスキップ
                     logging.warning(f'Channel: {channel.name} ({channel.id}) is already registered.')
 
             # 不要なチャンネル情報を削除する
@@ -554,7 +559,7 @@ class Channel(TortoiseModel):
             same_remocon_id_counts (dict[int, int]): 視聴可能なチャンネルの更新処理後の同一リモコン番号カウンタ
         """
 
-        # Step 1: 録画ファイルのメタデータにのみ存在するチャンネルの display_channel_id を一時値に変更
+        # Step 1: 今回の更新で新たに録画専用になったチャンネルの display_channel_id も一時値に変更
         # UNIQUE 制約を回避するため、並び替え前に全て一時的な値に変更する
         # SQLite では UNIQUE 制約はトランザクション内でも即座にチェックされるため、この処理が必要
         recording_only_channels = await cls.filter(is_watchable=False, type='GR')
@@ -590,12 +595,9 @@ class Channel(TortoiseModel):
             new_display_channel_id = channel.type.lower() + new_channel_number
             channel.channel_number = new_channel_number
             channel.display_channel_id = new_display_channel_id
-            try:
-                await channel.save()
-                logging.info(f'Updated recording-only channel branch number: {channel.id} -> {new_display_channel_id}')
-            except IntegrityError:
-                # 万が一競合が発生した場合（通常は発生しないはず）
-                logging.warning(f'Channel: {channel.name} ({channel.id}) display_channel_id conflict, skipped.')
+            # 万が一競合が発生した場合は、退避した ID が DB に残らないように呼び出し元でロールバックする
+            await channel.save()
+            logging.info(f'Updated recording-only channel branch number: {channel.id} -> {new_display_channel_id}')
 
 
     async def getCurrentAndNextProgram(self) -> tuple[Program | None, Program | None]:
