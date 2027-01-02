@@ -2311,7 +2311,14 @@ class RecordedScanTask:
             logging.warning(f'通知送信に失敗しました: {e}')
 
 
-    async def __runBackgroundAnalysis(self, recorded_program: schemas.RecordedProgram, should_notify: bool = False) -> None:
+    async def __runBackgroundAnalysis(
+        self,
+        recorded_program: schemas.RecordedProgram,
+        should_notify: bool = False,
+        *,
+        skip_thumbnail: bool = False,
+        skip_cm: bool = False,
+    ) -> None:
         """
         録画完了後のバックグラウンド解析タスク
         - サムネイル生成
@@ -2321,6 +2328,8 @@ class RecordedScanTask:
         Args:
             recorded_program (schemas.RecordedProgram): 解析対象の録画番組情報
             should_notify (bool): 解析完了後に通知を送信するかどうか
+            skip_thumbnail (bool): 同じ録画の復元時に生成済みのサムネイルを維持する
+            skip_cm (bool): 同じ録画の復元時に解析済みの CM 区間を維持する
         """
 
         # 録画ファイルのパスを anyio.Path に変換
@@ -2329,10 +2338,11 @@ class RecordedScanTask:
         try:
             logging.info(f'{file_path}: Starting background analysis task...')
             # 全録画のサムネイルを CM 解析より先に処理し、視聴で中断した工程だけを再開する。
-            generator = ThumbnailGenerator.fromRecordedProgram(recorded_program)
-            await RecordedAnalysisScheduler.run(file_path, 'Thumbnail', generator.generateAndSave)
+            if not skip_thumbnail:
+                generator = ThumbnailGenerator.fromRecordedProgram(recorded_program)
+                await RecordedAnalysisScheduler.run(file_path, 'Thumbnail', generator.generateAndSave)
             # MMT/TLV の CM 解析は非常に高負荷なので、明示的に有効化された環境だけで実行する。
-            if CMSectionsDetector.shouldAnalyze(
+            if not skip_cm and CMSectionsDetector.shouldAnalyze(
                 recorded_program.recorded_video.container_format,
                 self.config.video.enable_mmt_tlv_cm_analysis,
                 self.config.video.cm_detect_mode,
@@ -2345,8 +2355,8 @@ class RecordedScanTask:
                     cm_detect_mode = self.config.video.cm_detect_mode,
                 )
                 await RecordedAnalysisScheduler.run(file_path, 'CM', detector.detectAndSave)
-            else:
-                logging.info(f'{file_path}: Skipping MMT/TLV CM analysis because it is disabled.')
+            elif not skip_cm:
+                logging.info(f'{file_path}: Skipping CM analysis because it is disabled.')
             logging.info(f'{file_path}: Background analysis task completed.')
 
             # バックグラウンド解析完了後に通知を送信（サムネイル生成完了後）
@@ -2400,7 +2410,22 @@ class RecordedScanTask:
         db_recorded_video = await RecordedVideo.get_or_none(id=recorded_video_id)
         if db_recorded_video is None or db_recorded_video.status != 'Recorded':
             return
-        if db_recorded_video.thumbnail_info is not None and db_recorded_video.cm_sections is not None:
+        # 画像とメタデータがそろっていれば、代表サムネイルのユーザーによる差し替えも含めて維持する。
+        # いずれかの画像が欠けている場合だけサムネイル生成をやり直す。
+        skip_thumbnail = db_recorded_video.thumbnail_info is not None
+        if skip_thumbnail:
+            representative_path = anyio.Path(THUMBNAILS_DIR) / f'{db_recorded_video.file_hash}.webp'
+            skip_thumbnail = await representative_path.is_file()
+            for chapter in range(ThumbnailGenerator.chapterCount(db_recorded_video.thumbnail_info)):
+                if not await ThumbnailGenerator.tilePath(db_recorded_video.file_hash, chapter).is_file():
+                    skip_thumbnail = False
+                    break
+        skip_cm = db_recorded_video.cm_sections is not None
+        if skip_thumbnail and (skip_cm or not CMSectionsDetector.shouldAnalyze(
+            db_recorded_video.container_format,
+            self.config.video.enable_mmt_tlv_cm_analysis,
+            self.config.video.cm_detect_mode,
+        )):
             return
 
         # 新しいパスの録画番組情報で、バックグラウンド解析をやり直す
@@ -2412,7 +2437,9 @@ class RecordedScanTask:
             return
         recorded_program = schemas.RecordedProgram.model_validate(db_recorded_program, from_attributes=True)
         logging.info(f'{new_file_path}: Restarting background analysis task for restored file.')
-        task = asyncio.create_task(self.__runBackgroundAnalysis(recorded_program))
+        task = asyncio.create_task(self.__runBackgroundAnalysis(
+            recorded_program, skip_thumbnail=skip_thumbnail, skip_cm=skip_cm,
+        ))
         # 待機しない通常スキャンでも例外を回収する (ERROR ログは解析タスク内で出力する)
         task.add_done_callback(lambda completed: completed.exception() if not completed.cancelled() else None)
         self._background_tasks[new_file_path] = task
