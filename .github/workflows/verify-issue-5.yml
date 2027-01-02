@@ -1,0 +1,46 @@
+name: Verify issue 5 merge
+on:
+  push:
+    branches: [verify-issue-5]
+    paths: [.github/workflows/verify-issue-5.yml]
+permissions: {}
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Fetch exact candidate
+        run: |
+          set -euo pipefail
+          git init -q
+          git fetch --quiet --depth=1 https://github.com/iketetta/HonomiTV.git 6d69706bdbf7d133f25cf7b158aab5a197227904
+          git checkout --quiet --detach FETCH_HEAD
+      - name: Install server dependencies
+        working-directory: server
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/uv-cli"
+          "$RUNNER_TEMP/uv-cli/bin/pip" install uv==0.14.0
+          echo "$RUNNER_TEMP/uv-cli/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/uv-cli/bin/uv" sync --locked --python 3.13
+      - name: Fetch verified HonomiTV tools
+        working-directory: server
+        run: |
+          set -euo pipefail
+          curl --fail --location --retry 2 -o "$RUNNER_TEMP/thirdparty.tar.xz" https://github.com/makeding/HonomiTV/releases/download/thirdparty/thirdparty-linux.tar.xz
+          echo '52c67ab3cf57ddb10354ffa04bd2e3f267936683301d9ab225faffc268a6eb68  '"$RUNNER_TEMP/thirdparty.tar.xz" | sha256sum --check
+          tar -xJf "$RUNNER_TEMP/thirdparty.tar.xz"
+      - name: Compile and regression tests
+        working-directory: server
+        run: |
+          set -euo pipefail
+          uv run --no-sync python -m compileall -q app tests
+          uv run --no-sync pytest -q tests/test_{stream_encoding_options,recording_thumbnail_generator,video_encoding_cancellation,video_source_timeline,video_stream_empty_segment_fallback,live_stream,live_watched_history,remote_control_router,epgstation_common_api,cm_analyzer,mirakurun_stream_format,recording_playback_progress,upstream_playback_apis,recorded_scan_task_lifecycle,video_analysis_responsiveness,program_video_metadata}.py
+      - name: Test channel numbering and storage settings
+        working-directory: server
+        run: |
+          uv run --no-sync pytest -q tests/e2e/test_channels.py tests/e2e/test_server_settings.py tests/e2e/test_login_sessions.py
+      - name: Test capture and recording reconnection
+        working-directory: server
+        run: |
+          uv run --no-sync pytest -q tests/e2e/test_capture_scan.py::test_watch__offline_capture_folder_reconnected tests/e2e/test_capture_scan.py::test_watch__mount_network_drive_after_startup tests/e2e/test_recorded_scan.py::test_recorded_file_without_si__registered_after_copy tests/e2e/test_recorded_scan.py::test_recording_folder_reconnected__keeps_other_watchers_and_recording_id
