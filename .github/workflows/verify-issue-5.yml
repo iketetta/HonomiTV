@@ -13,7 +13,7 @@ jobs:
         run: |
           set -euo pipefail
           git init -q
-          git fetch --quiet --depth=1 https://github.com/iketetta/HonomiTV.git 6d69706bdbf7d133f25cf7b158aab5a197227904
+          git fetch --quiet --depth=1 https://github.com/iketetta/HonomiTV.git 7ac5c39f651bf296bf0d0127c26a08d2abae7bc8
           git checkout --quiet --detach FETCH_HEAD
       - name: Install server dependencies
         working-directory: server
