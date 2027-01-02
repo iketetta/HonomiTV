@@ -2,6 +2,27 @@
 
 ## HonoLink (explicit remote access)
 
+Browser tabs share the direct connection for the current login through the
+service worker. Automatic resume retries offline discovery once after 2 s,
+signaling transport failures after 1 and 3 s, and ICE with fresh peers after
+350 ms and 1 s. Each signaling origin has an 8 s opening deadline. Initial
+pairing, login rejection and application HTTP responses are never replayed.
+The browser sends one signed offer after gathering finishes or after 5 s
+with the candidates already available. This leaves time for the host's
+answer and the control channel within the 45 s negotiation deadline.
+
+For a dedicated static archive, run `yarn vite build --mode honolink` in
+`client/`. Both the page and service worker then enforce standalone mode
+without consulting runtime configuration. For a shared build, serve `/honolink.json` as
+`{"standalone":true}` on the static-only origin before PWA installation.
+The bundled value is false. In standalone mode the service worker routes
+API requests exclusively to the paired host; initial login requires the
+WEB- PIN and verification on both ends. Site storage is isolated by origin.
+
+An authenticated browser connected directly to HonomiTV upgrades its current login with `application_id: honomitv-web` and its public key via the existing HonoLink upgrade endpoint. The `honomitv-web-honomitv` Applet and client identity are bound into the handshake and stored for resume. Existing Android upgrades continue to use the Honorebi Applet.
+
+For a standalone browser, the authenticated host claims its PIN with `application_id: honomitv-web` and no `session_id`. The browser displays the verification string. The user compares it on both devices and approves on the host. The browser acknowledges that encrypted approval automatically and keeps the established connection for the first requests. The server receives the eight-character PIN without the browser-facing `WEB-` prefix.
+
 After a direct connection opens, the host immediately resumes discovery for
 that binding. Keep the current peer serving requests until a replacement has
 passed the pinned-key handshake, signed SDP and login checks on its own direct
@@ -13,7 +34,11 @@ Both names serve the same rendezvous instance. Try wss://hono.fleth.link/v1/pair
 
 The server-wide HonoLink switch defaults to off. GET /api/users/me/honolink-settings reports enabled to signed-in users. Only administrators can PUT enabled; enabling requires explicit disclaimer acceptance. Persist opt-in in the server data directory. Turning it off stops all listeners, requests and channels, preserving logins and bindings. Enabling restores only valid bindings. The switch is independent of the device capability and the login's honolink_enabled binding flag.
 
-Ordinary discovery, account management, LAN pairing and failed requests without a binding never contact the rendezvous service or STUN. The optional device-token field `capabilities: ["honolink"]` advertises support, not consent. Never infer support from a display name. An already authenticated client explicitly requests POST /api/users/me/honolink-upgrade over the LAN with its public_key. A disabled server returns 403 HONOLINK_DISABLED before signaling. Only the current capable session may upgrade. The local authenticated channel pins both peer keys and conveys a one-time invitation. The endpoints verify key possession and encrypted consent before binding, with no manual PIN, extra web approval, new login or media connection.
+Ordinary discovery, account management, LAN pairing and failed requests without a binding never contact the rendezvous service or STUN. The optional device-token field `capabilities: ["honolink"]` advertises support, not consent. Never infer support from a display name. An already authenticated client explicitly requests POST /api/users/me/honolink-upgrade with its public_key. For this endpoint, direct access to HonomiTV qualifies regardless of the client IP or subnet. Requests through the HonoLink tunnel carry `X-HonomiTV-Remote` and return 403 HONOLINK_LAN_REQUIRED. This rule does not grant LAN visitor privileges. A disabled server returns 403 HONOLINK_DISABLED before signaling.
+
+Only the current login may upgrade itself. Installing the Honorebi plugin after login does not require signing in again. The direct authenticated channel pins both peer keys and conveys a one-time invitation. The endpoints verify key possession and encrypted consent before binding, with no manual PIN, extra web approval, new login or media connection. Record Honorebi support together with the successful binding, never on invitation alone. Selecting an existing login by session_id for remote PIN pairing still requires advertised support.
+
+Retrying a direct upgrade supersedes that login's unfinished invitation immediately. If the client lost its local binding, the same login can request a fresh invitation with a new key. Keep the existing binding and listener until the replacement handshake succeeds. Replace only the binding observed when issuing the invitation, retire its previous listener and discovery registration, and leave other logins untouched.
 
 External first pairing still requires the account page's dedicated HonoLink action. POST /api/users/me/honolink with pin and optional session_id returns a private, browser-login-scoped attempt ID. GET /api/users/me/honolink/{id} polls state, POST confirms and DELETE cancels. Existing logins must prove possession of that very session inside the encrypted channel. A TV without an account can instead request a new login. A remote PIN is never submitted to the LAN device-auth endpoints. Match the verification string on both devices before explicitly allowing each side. A different network does not prevent approval.
 

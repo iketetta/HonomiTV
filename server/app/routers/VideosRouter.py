@@ -30,6 +30,8 @@ from tortoise import connections
 
 from app import logging, schemas
 from app.constants import JST, STATIC_DIR, THUMBNAILS_DIR
+from app.metadata import BackgroundJobs
+from app.metadata.BackgroundWorker import background_worker
 from app.metadata.RecordedScanTask import (
     RecordedFileMetadataNotStableError,
     RecordedFileMetadataRefreshError,
@@ -47,10 +49,8 @@ from app.streams.RecordingPlaybackTracker import (
     RecordingPlaybackVideo,
 )
 from app.utils.DisconnectAwareFileResponse import DisconnectAwareFileResponse
-from app.utils.DriveIOLimiter import DriveIOLimiter
 from app.utils.GGuide import GetRecordedGGuideImagePath
 from app.utils.JikkyoClient import JikkyoClient
-from app.utils.ProcessLimiter import ProcessLimiter
 from app.utils.RecordedWebVTTSidecar import RecordedWebVTTSidecar
 from app.utils.TSInformation import TSInformation
 
@@ -528,6 +528,7 @@ async def GetThumbnailResponse(
     request: Request,
     recorded_program: RecordedProgram,
     return_tiled: bool = False,
+    chapter: int = 0,
 ) -> FileResponse | Response:
     """
     サムネイル画像のレスポンスを生成する共通処理
@@ -536,7 +537,8 @@ async def GetThumbnailResponse(
     Args:
         request (Request): FastAPI のリクエストオブジェクト
         recorded_program (RecordedProgram): 録画番組情報
-        is_tile (bool, optional): シークバー用タイル画像かどうか. Defaults to False.
+        return_tiled (bool): シークバー用タイル画像かどうか
+        chapter (int): 0 から始まる章番号
 
     Returns:
         Union[FileResponse, Response]: サムネイル画像のレスポンス
@@ -618,25 +620,25 @@ async def GetThumbnailResponse(
             headers = headers,
         )
 
+    video = recorded_program.recorded_video
+    if chapter >= ThumbnailGenerator.chapterCount(video.thumbnail_info):
+        raise HTTPException(status_code=404, detail='Thumbnail chapter not found')
+
     # 録画中はシーク用タイルを生成しないため、タイル要求には常にデフォルト画像を返す。
     ## 代表画像は安定した書き込み済み区間から早期生成されるため、存在する場合は後段で通常どおり返す。
     if recorded_program.recorded_video.status == 'Recording' and return_tiled is True:
         return CreateDefaultThumbnailResponse()
 
     # サムネイル画像のパスを生成
-    suffix = '_tile' if return_tiled else ''
-    base_path = anyio.Path(str(THUMBNAILS_DIR)) / f'{recorded_program.recorded_video.file_hash}{suffix}'
-
-    # WebP のみを試す
-    thumbnail_path = None
-    media_type = None
-    path = base_path.with_suffix('.webp')
-    if await path.is_file():
-        thumbnail_path = path
-        media_type = 'image/webp'
+    if return_tiled:
+        thumbnail_path = ThumbnailGenerator.tilePath(video.file_hash, chapter)
+    else:
+        thumbnail_path = anyio.Path(THUMBNAILS_DIR) / f'{video.file_hash}.webp'
 
     # サムネイル画像が存在しない場合はデフォルトのサムネイル画像を返す
-    if thumbnail_path is None:
+    if not await thumbnail_path.is_file():
+        if chapter > 0:
+            raise HTTPException(status_code=404, detail='Thumbnail chapter not found')
         return CreateDefaultThumbnailResponse()
 
     # サムネイル画像のファイル情報を取得
@@ -656,7 +658,7 @@ async def GetThumbnailResponse(
     ## 事前に stat_result を渡すことで、返却前に ETag を含む返却予定のレスポンスヘッダーを確認できる
     response = FileResponse(
         path = thumbnail_path,
-        media_type = media_type,
+        media_type = 'image/webp',
         stat_result = stat_result,
         headers = {
             'Cache-Control': cache_control,
@@ -1834,20 +1836,11 @@ async def VideoReanalyzeAPI(
     """
 
     try:
-        file_path = anyio.Path(recorded_program.recorded_video.file_path)
-        # メタデータ再解析を実行
-        ## 重いサムネイル生成と CM 解析は RecordedScanTask の管理下で継続させ、
-        ## メタデータの DB 更新が終わった時点で API レスポンスを返す。
-        await RecordedScanTask().processRecordedFile(
-            file_path = file_path,
-            # 既に DB に登録されている録画ファイルのメタデータを強制的に再解析する
-            force_update = True,
-            # 指定されたサービスID (複数チャンネル選択用)
-            selected_service_id = selected_service_id,
-            # CM 解析とサムネイル生成は数十秒以上掛かるため、HTTP リクエストを待たせない
-            wait_background_analysis = False,
-            # ファイル情報のみを再解析するかどうか
-            files_only = files_only,
+        await background_worker.call(
+            BackgroundJobs.Reanalyze,
+            recorded_program.recorded_video.file_path,
+            selected_service_id,
+            files_only,
         )
 
     except Exception as ex:
@@ -2005,13 +1998,14 @@ async def VideoThumbnailUpdateAPI(
 async def VideoThumbnailTileAPI(
     request: Request,
     recorded_program: Annotated[RecordedProgram, Depends(GetRecordedProgram)],
+    chapter: Annotated[int, Query(ge=0, description='0 から始まるシーク用画像の章番号。')] = 0,
 ):
     """
     指定された録画番組のシークバー用サムネイルタイル画像を取得する。<br>
     サムネイル画像が生成されていない場合はデフォルトのサムネイル画像を返す。
     """
 
-    return await GetThumbnailResponse(request, recorded_program, return_tiled=True)
+    return await GetThumbnailResponse(request, recorded_program, return_tiled=True, chapter=chapter)
 
 
 @router.post(
@@ -2028,19 +2022,7 @@ async def VideoThumbnailRegenerateAPI(
     """
 
     try:
-        # RecordedProgram モデルを schemas.RecordedProgram に変換
-        recorded_program_schema = schemas.RecordedProgram.model_validate(recorded_program, from_attributes=True)
-
-        # 自動解析と同じ1枠を共有し、再生成 API の連打で子プロセスを増やさない。
-        ## この API は同時に何度でも呼び出せてしまうため、制限がないと呼ばれた数だけサムネイル生成プロセスが fork されてしまう
-        ## RecordedScanTask の録画完了後のバックグラウンド解析と処理内容が同じなので、セマフォのキーと取得順序も揃えている
-        file_path = anyio.Path(recorded_program.recorded_video.file_path)
-        async with ProcessLimiter.getSemaphore('RecordedScanTask', max_concurrency=1):
-            # DriveIOLimiter で同一 HDD に対してのバックグラウンドタスクの同時実行数を原則1セッションに制限
-            async with await DriveIOLimiter.getSemaphore(file_path):
-                # サムネイル画像の再生成を実行
-                generator = ThumbnailGenerator.fromRecordedProgram(recorded_program_schema)
-                await generator.generateAndSave()
+        await background_worker.call(BackgroundJobs.RegenerateThumbnail, recorded_program.id)
 
     except Exception as ex:
         logging.error(f'[VideoThumbnailRegenerateAPI] Failed to regenerate thumbnails for video_id {recorded_program.id}:', exc_info=ex)
@@ -2115,8 +2097,10 @@ async def VideoDeleteAPI(
                     logging.warning(f'[VideoDeleteAPI] Thumbnail file does not exist: {thumbnail_path}')
 
             # タイルサムネイル (.webp、旧仕様の .jpg)
-            for ext in ['.webp', '.jpg']:
-                tile_thumbnail_path = thumbnails_dir / f'{file_hash}_tile{ext}'
+            chapter_count = ThumbnailGenerator.chapterCount(recorded_program.recorded_video.thumbnail_info)
+            tile_paths = [ThumbnailGenerator.tilePath(file_hash, i) for i in range(chapter_count)]
+            tile_paths.append(thumbnails_dir / f'{file_hash}_tile.jpg')
+            for tile_thumbnail_path in tile_paths:
                 if await tile_thumbnail_path.is_file():
                     try:
                         await tile_thumbnail_path.unlink()
@@ -2126,7 +2110,7 @@ async def VideoDeleteAPI(
                             status_code = status.HTTP_500_INTERNAL_SERVER_ERROR,
                             detail = f'Failed to delete tile thumbnail file: {ex!s}',
                         )
-                elif ext == '.webp':  # JPEG はよほど長尺でない限り発生しないので WebP のみチェック
+                elif tile_thumbnail_path.suffix == '.webp':
                     logging.warning(f'[VideoDeleteAPI] Tile thumbnail file does not exist: {tile_thumbnail_path}')
         elif has_duplicates:
             logging.info(f'[VideoDeleteAPI] Skip deleting thumbnail files because other records with the same file_hash exist: {file_hash}')

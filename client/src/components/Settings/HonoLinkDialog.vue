@@ -30,7 +30,7 @@
                         <span class="honolink-device-chip__name">{{session.device_name}}</span>
                     </div>
                     <p class="honolink-dialog__desc">
-                        {{session ? '対象端末で' : '新しい端末で'}}「HonoLink」を選び、表示された 8 文字の PIN を入力してください。
+                        {{session ? '対象端末で' : '新しい端末で'}}「HonoLink」を選び、表示された PIN を入力してください。{{session ? '' : 'ブラウザの場合は WEB- も含めて入力します。'}}
                     </p>
                     <v-text-field
                         v-model="formattedPin"
@@ -73,12 +73,12 @@
                     </div>
                 </template>
 
-                <!-- 接続中 / 端末側の許可待ち -->
+                <!-- 接続中 -->
                 <div v-else class="honolink-status" role="status" aria-live="polite">
                     <v-progress-circular indeterminate color="primary" size="42" width="3.5" />
                     <div class="honolink-status__text">
-                        <strong>{{attempt.state === 'pending' ? '端末側の許可を待っています…' : '端末に接続しています…'}}</strong>
-                        <span>{{attempt.state === 'pending' ? '端末の画面で「許可」を選択してください。' : '安全な直接接続を確立しています。'}}</span>
+                        <strong>端末に接続しています…</strong>
+                        <span>安全な直接接続を確立しています。</span>
                     </div>
                 </div>
 
@@ -133,13 +133,21 @@ const userStore = useUserStore();
 const emit = defineEmits<{close: []; changed: []}>();
 const pin = ref('');
 const formattedPin = computed({
-    get: () => pin.value.length > 4 ? `${pin.value.slice(0, 4)} ${pin.value.slice(4)}` : pin.value,
+    get: () => {
+        if (pin.value.startsWith('WEB-')) return pin.value;
+        return pin.value.length > 4 ? `${pin.value.slice(0, 4)} ${pin.value.slice(4)}` : pin.value;
+    },
     set: (value: string) => {
-        pin.value = value.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 8);
+        const input = value.toUpperCase().replace(/\s/g, '');
+        if (!props.session && input.startsWith('WEB-')) {
+            pin.value = 'WEB-' + input.slice(4).replace(/[^A-Z0-9]/g, '').slice(0, 8);
+        } else {
+            pin.value = input.replace(/[^A-Z0-9]/g, '').slice(0, 8);
+        }
         error.value = '';
     },
 });
-const normalized = computed(() => pin.value.toUpperCase().replace(/[\s-]/g, ''));
+const normalized = computed(() => pin.value.replace(/^WEB-/, ''));
 const valid = computed(() => /^[A-HJ-NP-Z2-9]{8}$/.test(normalized.value));
 const busy = ref(false);
 const error = ref('');
@@ -217,7 +225,10 @@ async function act() {
             return;
         }
         const response = current ? await APIClient.post<IAttempt>(`${path}/${current.id}`) :
-            await APIClient.post<IAttempt>(path, {pin: normalized.value, session_id: target?.id});
+            await APIClient.post<IAttempt>(path, {
+                pin: normalized.value, session_id: target?.id,
+                application_id: pin.value.startsWith('WEB-') ? 'honomitv-web' : 'honorebi',
+            });
         if (response.type === 'error') {
             error.value = response.data.detail === 'HONOLINK_DISABLED' ? '管理者が HonoLink をオフにしています。サーバー管理者にお問い合わせください。' :
                 response.status === 429 ? '操作が多すぎます。時間をおいて再試行してください。' : '接続できませんでした。PIN と接続を確認してください。';

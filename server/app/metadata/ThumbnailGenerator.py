@@ -3,13 +3,18 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import ctypes
 import json
 import math
 import pathlib
 import random
 import subprocess
+import sys
+import tempfile
+import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Generator, Iterator
+from contextlib import closing
 from typing import Any, ClassVar, Literal, cast
 
 import anyio
@@ -41,6 +46,115 @@ from app.utils import (
 from app.utils.ProcessLimiter import ProcessLimiter
 
 
+# PyAV 同梱の libwebp の公開 ABI (webp/encode.h)。FFmpeg のオプションでは指定できない
+# low_memory と partition_limit を、既存の YUV プレーンに直接適用する。
+_WEBP_ENCODER_ABI_VERSION = 0x0210
+type TilePlanes = tuple[NDArray[np.uint8], NDArray[np.uint8], NDArray[np.uint8]]
+
+
+class _WebPConfig(ctypes.Structure):
+    _fields_ = [
+        ('lossless', ctypes.c_int), ('quality', ctypes.c_float), ('method', ctypes.c_int),
+        ('image_hint', ctypes.c_int), ('target_size', ctypes.c_int), ('target_PSNR', ctypes.c_float),
+        ('segments', ctypes.c_int), ('sns_strength', ctypes.c_int), ('filter_strength', ctypes.c_int),
+        ('filter_sharpness', ctypes.c_int), ('filter_type', ctypes.c_int), ('autofilter', ctypes.c_int),
+        ('alpha_compression', ctypes.c_int), ('alpha_filtering', ctypes.c_int), ('alpha_quality', ctypes.c_int),
+        ('pass', ctypes.c_int), ('show_compressed', ctypes.c_int), ('preprocessing', ctypes.c_int),
+        ('partitions', ctypes.c_int), ('partition_limit', ctypes.c_int), ('emulate_jpeg_size', ctypes.c_int),
+        ('thread_level', ctypes.c_int), ('low_memory', ctypes.c_int), ('near_lossless', ctypes.c_int),
+        ('exact', ctypes.c_int), ('use_delta_palette', ctypes.c_int), ('use_sharp_yuv', ctypes.c_int),
+        ('qmin', ctypes.c_int), ('qmax', ctypes.c_int),
+    ]
+
+
+class _WebPPicture(ctypes.Structure):
+    _fields_ = [
+        ('use_argb', ctypes.c_int), ('colorspace', ctypes.c_int), ('width', ctypes.c_int), ('height', ctypes.c_int),
+        ('y', ctypes.c_void_p), ('u', ctypes.c_void_p), ('v', ctypes.c_void_p),
+        ('y_stride', ctypes.c_int), ('uv_stride', ctypes.c_int),
+        ('a', ctypes.c_void_p), ('a_stride', ctypes.c_int), ('pad1', ctypes.c_uint32 * 2),
+        ('argb', ctypes.c_void_p), ('argb_stride', ctypes.c_int), ('pad2', ctypes.c_uint32 * 3),
+        ('writer', ctypes.c_void_p), ('custom_ptr', ctypes.c_void_p),
+        ('extra_info_type', ctypes.c_int), ('extra_info', ctypes.c_void_p),
+        ('stats', ctypes.c_void_p), ('error_code', ctypes.c_int), ('progress_hook', ctypes.c_void_p),
+        ('user_data', ctypes.c_void_p), ('pad3', ctypes.c_uint32 * 3),
+        ('pad4', ctypes.c_void_p), ('pad5', ctypes.c_void_p), ('pad6', ctypes.c_uint32 * 8),
+        ('memory_', ctypes.c_void_p), ('memory_argb_', ctypes.c_void_p), ('pad7', ctypes.c_void_p * 2),
+    ]
+
+
+class _WebPMemoryWriter(ctypes.Structure):
+    _fields_ = [
+        ('mem', ctypes.c_void_p), ('size', ctypes.c_size_t), ('max_size', ctypes.c_size_t),
+        ('pad', ctypes.c_uint32 * 1),
+    ]
+
+
+class _FrameExtractionWatchdog:
+    """録画解析ワーカーで、最後にフレームが進んでからの停止時間を監視する。"""
+
+    def __init__(self, process: subprocess.Popen[bytes], stall_seconds: float) -> None:
+        """
+        Args:
+            process: 読み取り待ちの解除に使う子プロセス
+            stall_seconds: 進捗が途絶えてから停止と判定するまでの秒数
+
+        Returns:
+            None
+        """
+
+        # 同期デコーダー専用。read() や demux() が戻らない間も監視スレッドは動作する。
+        self._condition = threading.Condition()
+        # progress() が期限を更新し、stop() が None を設定して監視終了を伝える。
+        self._stall_seconds = stall_seconds
+        self._deadline: float | None = time.monotonic() + stall_seconds
+        # デコーダーの正常な EOF と監視による打ち切りを呼び出し元で区別する。
+        self.timed_out = False
+
+        def Watch() -> None:
+            with self._condition:
+                while self._deadline is not None:
+                    remaining = self._deadline - time.monotonic()
+                    if remaining > 0:
+                        # 以前の期限に起きて最新の期限を再確認する。フレームごとのスレッド生成は不要。
+                        self._condition.wait(remaining)
+                        continue
+                    if process.poll() is None:
+                        self.timed_out = True
+                        process.kill()
+                    return
+
+        # stop() で終了を確認してから、呼び出し元がパイプと子プロセスを回収する。
+        self._thread = threading.Thread(target=Watch, daemon=True)
+        self._thread.start()
+
+    def progress(self) -> None:
+        """
+        Args:
+            なし
+
+        Returns:
+            None: 新しいフレームを取得した時点から期限を更新する
+        """
+
+        with self._condition:
+            self._deadline = time.monotonic() + self._stall_seconds
+
+    def stop(self) -> None:
+        """
+        Args:
+            なし
+
+        Returns:
+            None: 終了時は期限を待たずに監視を解除する
+        """
+
+        with self._condition:
+            self._deadline = None
+            self._condition.notify()
+        self._thread.join()
+
+
 class ThumbnailGenerator:
     """
     プレイヤーのシークバー用タイル画像と、候補区間内で最も良い1枚の代表サムネイルを生成するクラス
@@ -52,14 +166,13 @@ class ThumbnailGenerator:
     BASE_INTERVAL_SEC: ClassVar[float] = 5.0  # 基準となる間隔 (5秒)
     MAX_INTERVAL_SEC: ClassVar[float] = 30.0  # 最大間隔 (30秒)
     SCORING_SCALE: ClassVar[tuple[int, int]] = (480, 270)  # スコアリング・代表サムネイル選定時の解像度 (顔検出精度のため維持)
-    TILE_SCALE: ClassVar[tuple[int, int]] = (480, 270)  # タイル化時の1フレーム解像度 (width, height)
+    TILE_SCALE: ClassVar[tuple[int, int]] = (480, 270)  # 録画時間によらず固定するタイル1枚の解像度 (width, height)
     LEGACY_TILE_SCALE: ClassVar[tuple[int, int]] = (480, 270)  # 旧タイルの1フレーム解像度 (width, height)
     LEGACY_TILE_COLS: ClassVar[int] = 34  # 旧タイルの列数
 
     # WebP 出力の設定
     WEBP_QUALITY_REPRESENTATIVE: ClassVar[int] = 80  # 代表サムネイルの WebP 品質 (0-100)
     WEBP_QUALITY_TILE: ClassVar[int] = 71  # シークバーサムネイルタイルの WebP 品質 (0-100)
-    WEBP_COMPRESSION: ClassVar[int] = 6  # WebP 圧縮レベル (0-6)
     WEBP_MAX_SIZE: ClassVar[int] = 16383  # WebP の最大サイズ制限 (px)
 
     # MMT/TLV の HDR-to-SDR サムネイル変換設定
@@ -68,15 +181,14 @@ class ThumbnailGenerator:
     MMTS_HDR_TONEMAP_MOBIUS_PARAM: ClassVar[float] = 0.9
 
     # 外部プロセスのタイムアウト設定
-    FFMPEG_TIMEOUT: ClassVar[int] = 300  # FFmpeg サブプロセスのタイムアウト時間 (秒)
     MMTS_COLOR_TRANSFER_PROBE_TIMEOUT: ClassVar[int] = 60  # MMT/TLV の映像伝達特性を先頭 I フレームから取得するタイムアウト時間 (秒)
-    MMTS_FRAME_EXTRACTION_TIMEOUT: ClassVar[int] = 900  # MMT/TLV を FFmpeg で先頭から走査するフレーム抽出のタイムアウト時間 (秒)
-    TSREADEX_FRAME_EXTRACTION_TIMEOUT: ClassVar[int] = 600  # tsreadex 経由のフレーム抽出タイムアウト時間 (秒)
+    MMTS_FRAME_STALL_SECONDS: ClassVar[float] = 900  # FFmpeg から次の完全なフレームが届くまでの猶予
+    TSREADEX_FRAME_STALL_SECONDS: ClassVar[float] = 600  # tsreadex 経由で映像時刻が進むまでの猶予
     FRAME_EXTRACTION_MAX_DEMUX_PACKETS: ClassVar[int] = 20000  # 1候補位置でフレーム探索する最大パケット数
     FRAME_EXTRACTION_MAX_CONSECUTIVE_FAILURES: ClassVar[int] = 10  # 連続失敗時に残り候補を黒画像で埋める閾値
 
-    # サムネイル情報のバージョン
-    THUMBNAIL_INFO_VERSION: ClassVar[int] = 1
+    CHAPTER_SECONDS: ClassVar[int] = 30 * 60
+    FINAL_CHAPTER_MAX_SECONDS: ClassVar[int] = 35 * 60
 
     # サムネイルタイル移行時のバックアップ設定 (デバッグ用)
     MIGRATION_BACKUP_ENABLED: ClassVar[bool] = False
@@ -180,6 +292,7 @@ class ThumbnailGenerator:
         face_detection_mode: Literal['Human', 'Anime'] | None = None,
         has_video_stream_changes: bool = False,
         service_id: int | None = None,
+        thumbnail_mode: Literal['Chaptered', 'Legacy'] = 'Chaptered',
     ) -> None:
         """
         プレイヤーのシークバー用タイル画像と、候補区間内で最も良い1枚の代表サムネイルを生成するクラスを初期化する
@@ -204,8 +317,15 @@ class ThumbnailGenerator:
         self.has_video_stream_changes = has_video_stream_changes
         self.service_id = service_id
 
-        # 動画の長さに応じて適切なタイル化間隔を計算
+        # 全編のサンプリング時刻を維持し、各境界以降の最初のフレームから次の画像に切り替える。
         self.base_tile_interval_sec = self.__calculateBaseTileInterval(duration_sec)
+        self.thumbnail_mode = thumbnail_mode
+        self.chapter_starts = [0]
+        if thumbnail_mode == 'Chaptered':
+            start = 0
+            while duration_sec - start > self.FINAL_CHAPTER_MAX_SECONDS:
+                start += self.CHAPTER_SECONDS
+                self.chapter_starts.append(math.ceil(start * 10 / round(self.base_tile_interval_sec * 10)))
 
         # タイル情報を計算して初期化
         ## コンストラクタで計算することで、以降のメソッドで None チェックが不要になる
@@ -219,8 +339,38 @@ class ThumbnailGenerator:
         ) = self.__calculateTileLayout()
 
         # ファイルハッシュをベースにしたファイル名を生成
-        self.seekbar_thumbnails_tile_path = anyio.Path(str(THUMBNAILS_DIR / f"{file_hash}_tile.webp"))
+        self.seekbar_thumbnails_tile_path = self.tilePath(file_hash, 0)
         self.representative_thumbnail_path = anyio.Path(str(THUMBNAILS_DIR / f"{file_hash}.webp"))
+
+
+    @staticmethod
+    def chapterCount(info: schemas.ThumbnailInfo | None) -> int:
+        """
+        Args:
+            info: 保存済みのサムネイル情報
+
+        Returns:
+            int: タイル画像の枚数。旧形式と情報未登録の録画は 1 枚。
+        """
+
+        if info is not None and info['version'] == 2:
+            return len(info['chapter_starts'])
+        return 1
+
+
+    @staticmethod
+    def tilePath(file_hash: str, chapter: int) -> anyio.Path:
+        """
+        Args:
+            file_hash: 録画ファイルのハッシュ
+            chapter: 0 から始まる章番号
+
+        Returns:
+            anyio.Path: 先頭の章は従来と同じファイル名、以降は章番号付きの WebP
+        """
+
+        suffix = f'_{chapter}' if chapter else ''
+        return anyio.Path(THUMBNAILS_DIR) / f'{file_hash}_tile{suffix}.webp'
 
 
     @classmethod
@@ -331,6 +481,7 @@ class ThumbnailGenerator:
             face_detection_mode = face_detection_mode,
             has_video_stream_changes = recorded_program.recorded_video.has_video_stream_changes,
             service_id = recorded_program.channel.service_id if recorded_program.channel is not None else None,
+            thumbnail_mode = Config().video.thumbnail_mode,
         )
 
 
@@ -359,6 +510,7 @@ class ThumbnailGenerator:
             face_detection_mode = None,  # マイグレーション処理では使用しないため None
             has_video_stream_changes = False,  # マイグレーション処理では使用しないため False
             service_id = None,  # マイグレーション処理では使用しないため None
+            thumbnail_mode = 'Legacy',
         )
 
 
@@ -406,7 +558,6 @@ class ThumbnailGenerator:
                 executor,
                 self._generateAndSaveThumbnails,
                 candidate_offsets,
-                self.tile_rows,
             )
         except asyncio.CancelledError:
             should_wait_executor = False
@@ -417,7 +568,8 @@ class ThumbnailGenerator:
                 await ShutdownProcessPoolExecutor(executor, is_cancelled=False)
             # 視聴開始でワーカーが書き込み途中に終了した場合も、公開済みの画像を維持する。
             await self.representative_thumbnail_path.with_suffix('.pending.webp').unlink(missing_ok=True)
-            await self.seekbar_thumbnails_tile_path.with_suffix('.pending.webp').unlink(missing_ok=True)
+            for chapter in range(len(self.chapter_starts)):
+                await self.tilePath(self.file_hash, chapter).with_suffix('.pending.webp').unlink(missing_ok=True)
 
         if not success:
             # 代表サムネイルはタイルより先に保存しているので、タイルの生成に失敗した場合も revision を進めておく
@@ -495,6 +647,14 @@ class ThumbnailGenerator:
 
         # タイルの幅と高さを取得
         tile_width, tile_height = self.TILE_SCALE
+        if self.thumbnail_mode == 'Chaptered':
+            # 画像サイズは先頭の章を表す。後続の章は同じ列数で必要な行だけを確保する。
+            total_tiles = max(1, math.ceil(self.duration_sec / self.base_tile_interval_sec))
+            first_count = self.chapter_starts[1] if len(self.chapter_starts) > 1 else total_tiles
+            cols = min(16, first_count)
+            rows = math.ceil(first_count / cols)
+            return (self.base_tile_interval_sec, cols, rows, total_tiles, cols * tile_width, rows * tile_height)
+
         # WebP の最大サイズ制限から、1行あたりの最大列数と最大行数を算出
         max_cols = max(1, self.WEBP_MAX_SIZE // tile_width)
         max_rows = max(1, self.WEBP_MAX_SIZE // tile_height)
@@ -535,7 +695,7 @@ class ThumbnailGenerator:
                 f'Adjusting interval again to {tile_interval_sec:.1f} sec.'
             )
 
-        # タイル画像全体の幅と高さを算出
+        # すべての候補を 480x270 のまま配置する。
         tile_cols = max_cols
         tile_image_width = tile_width * tile_cols
         tile_image_height = tile_height * tile_rows
@@ -573,7 +733,6 @@ class ThumbnailGenerator:
     def _generateAndSaveThumbnails(
         self,
         candidate_offsets: list[float],
-        tile_rows: int,
     ) -> bool:
         """
         サブプロセス内でフレーム抽出・スコアリング・タイル生成・代表サムネイル保存まで行う
@@ -583,7 +742,6 @@ class ThumbnailGenerator:
 
         Args:
             candidate_offsets (list[float]): 抽出するフレームのタイムスタンプ (秒) のリスト
-            tile_rows (int): タイルの行数
 
         Returns:
             bool: 成功時は True、失敗時は False
@@ -601,29 +759,21 @@ class ThumbnailGenerator:
         ## 映像 PID や映像ストリーム構成が途中で変わる TS は PyAV のストリーム固定シークと相性が悪いため、
         ## 該当録画だけ tsreadex で映像 PID を固定化した TS を順次デコードする
         if self.container_format == 'MMT/TLV':
-            result = self.__extractAndScoreFramesWithFFmpeg(candidate_offsets)
+            frames = self.__extractFramesWithFFmpeg(candidate_offsets)
         elif self.has_video_stream_changes is True and self.container_format == 'MPEG-TS':
-            result = self.__extractAndScoreFramesWithTSReadEx(candidate_offsets)
+            frames = self.__extractFramesWithTSReadEx(candidate_offsets)
         else:
-            result = self.__extractAndScoreFrames(candidate_offsets)
-        if result is None:
-            logging.error(f'{self.file_path}: Failed to extract and score frames.')
-            return False
+            frames = self.__extractFrames(candidate_offsets)
 
-        all_frames, best_frame_index = result
-        if len(all_frames) == 0:
-            logging.error(f'{self.file_path}: No frames extracted at all.')
+        # デコーダーと代表画像の評価は全編で共有し、タイルだけを章ごとに保存する。
+        with closing(frames):
+            best_frame, tiles_saved = self.__fillTileAndSelectRepresentative(frames)
+        if best_frame is None:
+            logging.error(f'{self.file_path}: Failed to extract and score frames.')
             return False
 
         # 2. 代表サムネイルを先に保存（ユーザー体験を優先）
         start_time_representative = time.time()
-        if best_frame_index is not None:
-            best_frame = all_frames[best_frame_index]
-        else:
-            # 候補区間内にフレームがない場合はランダムに選択
-            logging.warning(f'{self.file_path}: No frames found in candidate intervals. Selecting a random frame.')
-            best_frame = random.choice(all_frames)
-
         if not self.__saveRepresentativeThumbnail(best_frame):
             logging.error(f'{self.file_path}: Failed to save representative thumbnail.')
             return False
@@ -631,39 +781,30 @@ class ThumbnailGenerator:
 
         logging.info(f'{self.file_path}: Representative thumbnail saved. ({time.time() - start_time_representative:.2f} sec)')
 
-        # 3. タイル画像を生成・保存
-        start_time_tile = time.time()
-        if not self.__generateAndSaveTileImage(all_frames, tile_rows):
-            logging.error(f'{self.file_path}: Failed to generate and save tile image.')
+        # 全章が完成してから公開する。生成中断時は以前のタイルを維持する。
+        if not tiles_saved:
             return False
-
-        logging.info(f'{self.file_path}: Tile image generation completed. ({time.time() - start_time_tile:.2f} sec)')
+        for chapter in reversed(range(len(self.chapter_starts))):
+            path = pathlib.Path(self.tilePath(self.file_hash, chapter))
+            path.with_suffix('.pending.webp').replace(path)
         return True
 
 
-    def __extractAndScoreFrames(
-        self,
-        candidate_offsets: list[float],
-    ) -> tuple[list[NDArray[np.uint8]], int | None] | None:
+    def __extractFrames(self, candidate_offsets: list[float]) -> Generator[NDArray[np.uint8]]:
         """
-        PyAV でフレーム抽出し、候補区間内のフレームをスコアリングして最良フレームを特定する
+        PyAV で録画ファイルをシークし、各候補のフレームを順に返す。
 
         Args:
             candidate_offsets (list[float]): 抽出するフレームのタイムスタンプ (秒) のリスト
 
-        Returns:
-            tuple[list[NDArray[np.uint8]], int | None] | None:
-                - 全フレームの BGR 配列リスト (SCORING_SCALE)
-                - 最良フレームのインデックス (候補区間内にフレームがない場合は None)
-                - エラー時は None
+        Yields:
+            NDArray[np.uint8]: 代表画像の評価用 BGR フレーム
         """
 
         try:
             start_time_frame_extraction = time.time()
 
-            # 結果を格納するリスト
             scoring_width, scoring_height = self.SCORING_SCALE
-            bgr_frames: list[NDArray[np.uint8]] = []
             consecutive_failed_frames = 0
 
             # MPEG-TS の場合は format を明示的に指定
@@ -675,7 +816,7 @@ class ThumbnailGenerator:
                 # 映像のない入力は録画側の不備として扱い、コンテナを閉じて失敗を返す
                 if len(container.streams.video) == 0:
                     logging.error(f'{self.file_path}: No video stream found in ThumbnailGenerator.')
-                    return None
+                    return
                 video_stream = container.streams.video[0]
                 video_stream.codec_context.thread_count = 1
                 # コンテナは 1 回だけ開き、各フレーム抽出で seek を繰り返す
@@ -735,17 +876,14 @@ class ThumbnailGenerator:
                             # フレームが取得できなかった場合は黒画像を使用
                             logging.warning(f'{self.file_path}: Failed to extract frame at {offset_sec:.2f}s. Using black image.')
                             black_frame = np.zeros((scoring_height, scoring_width, 3), dtype=np.uint8)
-                            bgr_frames.append(black_frame)
+                            yield black_frame
                             consecutive_failed_frames += 1
                             if consecutive_failed_frames >= self.FRAME_EXTRACTION_MAX_CONSECUTIVE_FAILURES:
                                 # 連続失敗後も全候補でシークを続けると、異常 TS で数十分単位の処理になる
                                 ## 既に取得済みの前半フレームは代表サムネ候補として使えるため、残りは黒画像で埋めて処理を終える
-                                remaining_frame_count = len(candidate_offsets) - len(bgr_frames)
-                                if remaining_frame_count > 0:
-                                    bgr_frames.extend(
-                                        np.zeros((scoring_height, scoring_width, 3), dtype=np.uint8)
-                                        for _ in range(remaining_frame_count)
-                                    )
+                                remaining_frame_count = len(candidate_offsets) - i - 1
+                                for _ in range(remaining_frame_count):
+                                    yield black_frame
                                 logging.warning(
                                     f'{self.file_path}: Stopped frame extraction after consecutive failures. '
                                     f'[failed_count: {consecutive_failed_frames}, filled_black_frames: {remaining_frame_count}]'
@@ -760,9 +898,9 @@ class ThumbnailGenerator:
                         ## 1440x1080 から一気に 480x270 まで縮小するため INTER_AREA を使う
                         img_resized = cv2.resize(img_rgb, (scoring_width, scoring_height), interpolation=cv2.INTER_AREA)
 
-                        # RGB から OpenCV 向けの BGR に変換して bgr_frames に追加する
+                        # OpenCV 向けの BGR に変換し、1枚ずつ評価とタイル配置へ渡す。
                         img_bgr = cast(NDArray[np.uint8], cv2.cvtColor(img_resized, cv2.COLOR_RGB2BGR))
-                        bgr_frames.append(img_bgr)
+                        yield img_bgr
                         consecutive_failed_frames = 0
 
                         # 進捗ログ（50フレームごと）
@@ -777,17 +915,14 @@ class ThumbnailGenerator:
                             exc_info=ex,
                         )
                         black_frame = np.zeros((scoring_height, scoring_width, 3), dtype=np.uint8)
-                        bgr_frames.append(black_frame)
+                        yield black_frame
                         consecutive_failed_frames += 1
 
                         if consecutive_failed_frames >= self.FRAME_EXTRACTION_MAX_CONSECUTIVE_FAILURES:
                             # 例外が連続する場合も同じく異常 TS とみなし、残り候補の逐次シークを打ち切る
-                            remaining_frame_count = len(candidate_offsets) - len(bgr_frames)
-                            if remaining_frame_count > 0:
-                                bgr_frames.extend(
-                                    np.zeros((scoring_height, scoring_width, 3), dtype=np.uint8)
-                                    for _ in range(remaining_frame_count)
-                                )
+                            remaining_frame_count = len(candidate_offsets) - i - 1
+                            for _ in range(remaining_frame_count):
+                                yield black_frame
                             logging.warning(
                                 f'{self.file_path}: Stopped frame extraction after consecutive errors. '
                                 f'[failed_count: {consecutive_failed_frames}, filled_black_frames: {remaining_frame_count}]'
@@ -812,19 +947,16 @@ class ThumbnailGenerator:
                                 f'{self.file_path}: Failed to reopen container after error.',
                                 exc_info=reopen_ex,
                             )
-                            return None
+                            return
             finally:
                 container.close()
 
-            logging.info(f'{self.file_path}: All {len(bgr_frames)} frames extraction completed. ({time.time() - start_time_frame_extraction:.2f} sec)')
-
-            # フレーム抽出方法に関わらず、共通の代表サムネイル選定処理を適用する
-            return (bgr_frames, self.__scoreFrames(bgr_frames))
+            logging.info(f'{self.file_path}: Extracted and scored {len(candidate_offsets)} frames. ({time.time() - start_time_frame_extraction:.2f} sec)')
 
         except (av.error.FFmpegError, OSError) as ex:
             # 読めない録画は失敗を返すが、スコアリングのコードや OpenCV の不備は例外のまま伝える
             logging.error(f'{self.file_path}: Error in PyAV frame extraction and scoring:', exc_info=ex)
-            return None
+            return
 
 
     def __runMMTSFFmpeg(self, options: list[str], timeout: int) -> subprocess.CompletedProcess[bytes]:
@@ -926,29 +1058,21 @@ class ThumbnailGenerator:
             return None
 
 
-    def __extractAndScoreFramesWithFFmpeg(
-        self,
-        candidate_offsets: list[float],
-    ) -> tuple[list[NDArray[np.uint8]], int | None] | None:
+    def __extractFramesWithFFmpeg(self, candidate_offsets: list[float]) -> Generator[NDArray[np.uint8]]:
         """
-        MMT/TLV 録画を同梱 FFmpeg で順次デコードし、等間隔のサムネイルフレームを抽出する
+        MMT/TLV をデコードし、FFmpeg の標準出力から 1 枚ずつ返す。
 
         Args:
             candidate_offsets (list[float]): 抽出するフレームのタイムスタンプ (秒) のリスト
 
-        Returns:
-            tuple[list[NDArray[np.uint8]], int | None] | None:
-                - 全フレームの BGR 配列リスト (SCORING_SCALE)
-                - 最良フレームのインデック (候補区間内にフレームがない場合は None)
-                - エラー時は None
+        Yields:
+            NDArray[np.uint8]: 代表画像の評価用 BGR フレーム
         """
 
         try:
             start_time_frame_extraction = time.time()
             scoring_width, scoring_height = self.SCORING_SCALE
             expected_frame_count = len(candidate_offsets)
-            if expected_frame_count == 0:
-                return ([], None)
 
             # HLG / PQ の VUI が付与された放送映像だけを HDR-to-SDR 変換する。
             ## 4K であることだけを条件にすると、ARIB STD-B32 で許容されている BT.2020 SDR まで誤って tone-map してしまう。
@@ -991,91 +1115,94 @@ class ThumbnailGenerator:
                 'pipe:1',
             ]
 
-            # rawvideo を stdout から一括取得し、1フレームごとの BGR 配列に復元する。
-            ## 従来経路も全スコアリング用フレームをメモリ上に保持するため、メモリ使用量は同程度に収まる。
-            process = self.__runMMTSFFmpeg(ffmpeg_options, self.MMTS_FRAME_EXTRACTION_TIMEOUT)
+            # stderr は別に受け、rawvideo はパイプから 1 枚分だけ読み取る。
             frame_size = scoring_width * scoring_height * 3
-            decoded_frame_count = len(process.stdout) // frame_size
-            trailing_byte_count = len(process.stdout) % frame_size
+            with subprocess.Popen(
+                [LIBRARY_PATH['tlvdemux'], 'pipe', '--mpegts', '--primary-layer-only', str(self.file_path)],
+                stdout = subprocess.PIPE,
+            ) as source, tempfile.TemporaryFile() as errors:
+                try:
+                    with subprocess.Popen(
+                        ffmpeg_options,
+                        stdin = source.stdout,
+                        stdout = subprocess.PIPE,
+                        stderr = errors,
+                    ) as process:
+                        assert process.stdout is not None
+                        # 長時間録画でも、完全なフレームが出力される間は抽出を続ける。
+                        watchdog = _FrameExtractionWatchdog(process, self.MMTS_FRAME_STALL_SECONDS)
+                        try:
+                            decoded_frame_count = 0
+                            last_frame = None
+                            while decoded_frame_count < expected_frame_count:
+                                data = process.stdout.read(frame_size)
+                                if len(data) != frame_size:
+                                    if data:
+                                        logging.warning(
+                                            f'{self.file_path}: FFmpeg MMT/TLV rawvideo output has incomplete trailing data. '
+                                            f'[trailing_bytes: {len(data)}]'
+                                        )
+                                    break
+                                last_frame = np.frombuffer(data, dtype=np.uint8).reshape((scoring_height, scoring_width, 3))
+                                decoded_frame_count += 1
+                                watchdog.progress()
+                                yield last_frame
+                            process.wait()
+                        finally:
+                            watchdog.stop()
+                            if process.poll() is None:
+                                process.kill()
+                finally:
+                    if source.poll() is None:
+                        source.kill()
 
-            # FFmpeg から1枚もフレームを得られなかった場合は、終了コードにかかわらず生成失敗とする。
-            if decoded_frame_count == 0:
-                error_message = process.stderr.decode('utf-8', errors='ignore')[-4000:]
-                logging.error(
-                    f'{self.file_path}: FFmpeg MMT/TLV frame extraction failed. '
-                    f'[return_code: {process.returncode}]\n{error_message}'
-                )
-                return None
+                if watchdog.timed_out:
+                    logging.error(
+                        f'{self.file_path}: FFmpeg MMT/TLV extraction stalled for '
+                        f'{self.MMTS_FRAME_STALL_SECONDS}s at frame {decoded_frame_count}/{expected_frame_count}.'
+                    )
+                    return
 
-            # 中途まで有効なフレームを得ている場合は、部分的なデコード成果をサムネイルに活用する。
-            if process.returncode != 0:
-                error_message = process.stderr.decode('utf-8', errors='ignore')[-4000:]
-                logging.warning(
-                    f'{self.file_path}: FFmpeg MMT/TLV frame extraction finished with an error after decoding '
-                    f'{decoded_frame_count} frames. [return_code: {process.returncode}]\n{error_message}'
-                )
-            if trailing_byte_count != 0:
-                logging.warning(
-                    f'{self.file_path}: FFmpeg MMT/TLV rawvideo output has incomplete trailing data. '
-                    f'[trailing_bytes: {trailing_byte_count}]'
-                )
+                # 中途までデコードできた録画では、最後の有効フレームを残りの候補にも使用する。
+                if process.returncode != 0 or last_frame is None:
+                    errors.seek(max(0, errors.tell() - 4000))
+                    message = errors.read().decode('utf-8', errors='ignore')
+                    logging.warning(
+                        f'{self.file_path}: FFmpeg decoded {decoded_frame_count} MMT/TLV frames. '
+                        f'[return_code: {process.returncode}]\\n{message}'
+                    )
+                    if last_frame is None:
+                        return
 
-            # スコアリングは読み取り専用なので、FFmpeg の出力を各フレームのビューとして共有する。
-            bgr_frames: list[NDArray[np.uint8]] = []
-            for frame_index in range(min(decoded_frame_count, expected_frame_count)):
-                frame = np.frombuffer(
-                    process.stdout,
-                    dtype = np.uint8,
-                    count = frame_size,
-                    offset = frame_index * frame_size,
-                )
-                bgr_frames.append(frame.reshape((scoring_height, scoring_width, 3)))
-
-            # 録画末尾が想定より短い場合もタイルレイアウトを崩さないよう、不足分は最後の有効フレームで補う。
-            ## 有効フレームが1枚もない場合は上で失敗しているため、ここでは必ず末尾フレームを参照できる。
-            if len(bgr_frames) < expected_frame_count:
-                missing_frame_count = expected_frame_count - len(bgr_frames)
+            if decoded_frame_count < expected_frame_count:
                 logging.warning(
                     f'{self.file_path}: FFmpeg MMT/TLV frame extraction produced fewer frames than expected. '
-                    f'[expected: {expected_frame_count}, actual: {len(bgr_frames)}]'
+                    f'[expected: {expected_frame_count}, actual: {decoded_frame_count}]'
                 )
-                bgr_frames.extend(bgr_frames[-1].copy() for _ in range(missing_frame_count))
+                for _ in range(expected_frame_count - decoded_frame_count):
+                    yield last_frame
 
             logging.info(
-                f'{self.file_path}: FFmpeg extracted {len(bgr_frames)} MMT/TLV frames. '
+                f'{self.file_path}: FFmpeg extracted and scored {expected_frame_count} MMT/TLV frames. '
                 f'({time.time() - start_time_frame_extraction:.2f} sec)'
             )
-            return (bgr_frames, self.__scoreFrames(bgr_frames))
-
-        except subprocess.TimeoutExpired:
-            logging.error(
-                f'{self.file_path}: FFmpeg MMT/TLV frame extraction timed out after '
-                f'{self.MMTS_FRAME_EXTRACTION_TIMEOUT} seconds.'
-            )
-            return None
-        except Exception as ex:
-            logging.error(f'{self.file_path}: Error in FFmpeg MMT/TLV frame extraction and scoring:', exc_info=ex)
-            return None
+        except OSError as ex:
+            logging.error(f'{self.file_path}: Error in FFmpeg MMT/TLV frame extraction:', exc_info=ex)
 
 
-    def __extractAndScoreFramesWithTSReadEx(
-        self,
-        candidate_offsets: list[float],
-    ) -> tuple[list[NDArray[np.uint8]], int | None] | None:
+    def __extractFramesWithTSReadEx(self, candidate_offsets: list[float]) -> Generator[NDArray[np.uint8]]:
         """
-        tsreadex 経由の TS を PyAV で順次デコードし、候補区間内のフレームをスコアリングして最良フレームを特定する
+        tsreadex 経由の TS を順次デコードし、各候補の直前の I フレームを返す。
 
         Args:
             candidate_offsets (list[float]): 抽出するフレームのタイムスタンプ (秒) のリスト
 
-        Returns:
-            tuple[list[NDArray[np.uint8]], int | None] | None:
-                - 全フレームの BGR 配列リスト (SCORING_SCALE)
-                - 最良フレームのインデックス (候補区間内にフレームがない場合は None)
-                - エラー時は None
+        Yields:
+            NDArray[np.uint8]: 代表画像の評価用 BGR フレーム
         """
 
         tsreadex_process: subprocess.Popen[bytes] | None = None
+        watchdog: _FrameExtractionWatchdog | None = None
         container: Any | None = None
         try:
             start_time_frame_extraction = time.time()
@@ -1122,15 +1249,16 @@ class ThumbnailGenerator:
             )
             if tsreadex_process.stdout is None:
                 logging.error(f'{self.file_path}: Failed to open tsreadex stdout pipe.')
-                return None
+                return
 
             # パイプ入力は seek できないため、tsreadex の出力を先頭から順次デコードする
             ## 通常経路の backward seek に近づけるため、候補時刻を超えた時点で直前の I フレームを採用する
+            watchdog = _FrameExtractionWatchdog(tsreadex_process, self.TSREADEX_FRAME_STALL_SECONDS)
             container_for_read = cast(Any, av.open(tsreadex_process.stdout, format='mpegts'))
             container = container_for_read
             if len(container_for_read.streams.video) == 0:
                 logging.error(f'{self.file_path}: No video stream found in tsreadex output.')
-                return None
+                return
             video_stream = container_for_read.streams.video[0]
             video_stream.codec_context.thread_count = 1
 
@@ -1160,21 +1288,18 @@ class ThumbnailGenerator:
 
             first_frame_time: float | None = None
             previous_frame_bgr: NDArray[np.uint8] | None = None
-            previous_frame_relative_time: float | None = None
-            bgr_frames: list[NDArray[np.uint8]] = []
+            latest_frame_time: float | None = None
             next_candidate_index = 0
             for decoded_frame in DecodeIFrames():
-                if time.time() - start_time_frame_extraction > self.TSREADEX_FRAME_EXTRACTION_TIMEOUT:
-                    logging.error(
-                        f'{self.file_path}: tsreadex frame extraction timed out after '
-                        f'{self.TSREADEX_FRAME_EXTRACTION_TIMEOUT} seconds.'
-                    )
-                    return None
                 if decoded_frame.time is None:
                     continue
                 if first_frame_time is None:
                     first_frame_time = float(decoded_frame.time)
                 relative_time = float(decoded_frame.time) - first_frame_time
+                # 同じ時刻の繰り返しや巻き戻りは進捗に含めず、最も先まで到達した時刻で更新する。
+                if latest_frame_time is None or relative_time > latest_frame_time:
+                    latest_frame_time = relative_time
+                    watchdog.progress()
 
                 # 既存のスコアリング入力と同じ解像度に縮小し、次の候補時刻をまたいだ時に直前フレームとして使う
                 img_rgb = decoded_frame.to_ndarray(format='rgb24')
@@ -1184,54 +1309,58 @@ class ThumbnailGenerator:
                 # 候補時刻を超えた場合、通常経路の backward seek と同じく直前の I フレームを採用する
                 ## 先頭だけは直前フレームが存在しないため、最初に取得できた I フレームを使う
                 while next_candidate_index < expected_frame_count and relative_time + 0.001 >= candidate_offsets[next_candidate_index]:
-                    if previous_frame_bgr is not None:
-                        bgr_frames.append(previous_frame_bgr.copy())
-                    else:
-                        bgr_frames.append(bgr_frame.copy())
+                    yield previous_frame_bgr if previous_frame_bgr is not None else bgr_frame
                     next_candidate_index += 1
 
                 previous_frame_bgr = bgr_frame
-                previous_frame_relative_time = relative_time
 
                 # 必要な候補枚数を取得したら、tsreadex 側の入力パイプを閉じて処理を終える
                 if next_candidate_index >= expected_frame_count:
                     break
 
+            # 監視によるパイプ切断は、録画末尾の不足分を補完する前に失敗として返す。
+            watchdog.stop()
+            timed_out = watchdog.timed_out
+            watchdog = None
+            if timed_out:
+                logging.error(
+                    f'{self.file_path}: tsreadex extraction stalled for '
+                    f'{self.TSREADEX_FRAME_STALL_SECONDS}s at frame {next_candidate_index}/{expected_frame_count}.'
+                )
+                return
+
             # 最後の I フレーム以降に残った候補は、通常経路の backward seek と同じく末尾側の直前フレームで埋める
             ## デコード済みフレームが1枚もない場合は、後続の不足補完で黒画像にする
             while (
                 next_candidate_index < expected_frame_count and
-                previous_frame_bgr is not None and
-                previous_frame_relative_time is not None
+                previous_frame_bgr is not None
             ):
-                bgr_frames.append(previous_frame_bgr.copy())
+                yield previous_frame_bgr
                 next_candidate_index += 1
 
             # 末尾までに候補数へ届かない場合でもタイル枚数を維持し、保存処理の前提を崩さない
-            missing_frame_count = expected_frame_count - len(bgr_frames)
+            missing_frame_count = expected_frame_count - next_candidate_index
             if missing_frame_count > 0:
                 logging.warning(
                     f'{self.file_path}: tsreadex frame extraction produced fewer frames than expected. '
-                    f'[expected: {expected_frame_count}, actual: {len(bgr_frames)}]'
+                    f'[expected: {expected_frame_count}, actual: {next_candidate_index}]'
                 )
-                bgr_frames.extend(
-                    np.zeros((scoring_height, scoring_width, 3), dtype=np.uint8)
-                    for _ in range(missing_frame_count)
-                )
+                black_frame = np.zeros((scoring_height, scoring_width, 3), dtype=np.uint8)
+                for _ in range(missing_frame_count):
+                    yield black_frame
 
             logging.info(
-                f'{self.file_path}: tsreadex extracted {len(bgr_frames)} frames. '
+                f'{self.file_path}: tsreadex extracted and scored {expected_frame_count} frames. '
                 f'({time.time() - start_time_frame_extraction:.2f} sec)'
             )
-
-            # フレーム抽出方法に関わらず、共通の代表サムネイル選定処理を適用する
-            return (bgr_frames, self.__scoreFrames(bgr_frames))
 
         except (av.error.FFmpegError, OSError) as ex:
             # tsreadex の入出力とデコードの失敗だけを扱い、依存・コードの不備は通常経路と同様に伝える
             logging.error(f'{self.file_path}: Error in tsreadex frame extraction and scoring:', exc_info=ex)
-            return None
+            return
         finally:
+            if watchdog is not None:
+                watchdog.stop()
             if container is not None:
                 try:
                     container.close()
@@ -1251,18 +1380,60 @@ class ThumbnailGenerator:
                     logging.warning(f'{self.file_path}: tsreadex process did not stop within timeout.')
 
 
-    def __scoreFrames(self, bgr_frames: list[NDArray[np.uint8]]) -> int | None:
+    def __createTileImage(self, chapter: int) -> TilePlanes:
         """
-        候補区間内のフレームをスコアリングし、代表サムネイルに使うフレームのインデックスを返す
+        WebP の入力形式でタイルを確保し、最終行の余白を含めて黒で初期化する。
 
         Args:
-            bgr_frames (list[NDArray[np.uint8]]): BGR フレームのリスト (SCORING_SCALE)
+            chapter: 0 から始まる章番号
 
         Returns:
-            int | None: 最良フレームのインデックス (候補区間内にフレームがない場合は None)
+            TilePlanes: エンコーダーへ直接渡す YUV420P 画像
         """
 
-        start_time_scoring = time.time()
+        end = self.chapter_starts[chapter + 1] if chapter + 1 < len(self.chapter_starts) else self.total_tiles
+        height = math.ceil((end - self.chapter_starts[chapter]) / self.tile_cols) * self.TILE_SCALE[1]
+        width = self.tile_image_width
+        return (
+            np.full((height, width), 16, dtype=np.uint8),
+            np.full((height // 2, width // 2), 128, dtype=np.uint8),
+            np.full((height // 2, width // 2), 128, dtype=np.uint8),
+        )
+
+
+    def __placeTileFrame(self, tile: TilePlanes, index: int, frame: NDArray[np.uint8]) -> None:
+        """
+        Args:
+            tile: シークバー用のタイル画像
+            index: 録画先頭からのフレーム番号
+            frame: 評価済みの BGR フレーム
+
+        Returns:
+            None: 1 枚分だけ色変換し、各プレーンの最終位置に転送する
+        """
+
+        row, col = divmod(index, self.tile_cols)
+        yuv = av.VideoFrame.from_ndarray(frame, format='bgr24').reformat(format='yuv420p')
+        # 色差プレーンは縦横とも輝度の半分。各行末のアラインメント分は転送対象から除く。
+        for src, dst in zip(yuv.planes, tile, strict=True):
+            source = np.frombuffer(memoryview(src), dtype=np.uint8).reshape(src.height, src.line_size)
+            y, x = row * src.height, col * src.width
+            dst[y:y + src.height, x:x + src.width] = source[:, :src.width]
+
+
+    def __fillTileAndSelectRepresentative(
+        self,
+        frames: Iterator[NDArray[np.uint8]],
+    ) -> tuple[NDArray[np.uint8] | None, bool]:
+        """
+        抽出順にタイルへ配置し、代表画像に選んだ 1 枚だけを元の解像度で保持する。
+
+        Args:
+            frames: デコーダーが順次返す BGR フレーム
+
+        Returns:
+            tuple[NDArray[np.uint8] | None, bool]: 代表画像と全章の保存結果
+        """
 
         def LoadFaceCascade(path: pathlib.Path) -> cv2.CascadeClassifier:
             """
@@ -1292,53 +1463,44 @@ class ThumbnailGenerator:
             # アニメ顔検出時は精度向上のため、実写顔検出器を併用
             auxiliary_face_cascade = LoadFaceCascade(self.HUMAN_FACE_CASCADE_PATH)
 
-        # 候補区間内のフレームを収集してスコアリング
-        # (index, score, found_face) のリスト
-        scored_frames: list[tuple[int, float, bool]] = []
-        total_frames = len(bgr_frames)
-        cols = self.tile_cols
-        for idx in range(total_frames):
-            # このフレームの動画内時間(秒)
-            time_offset = idx * self.tile_interval_sec
-            # 候補区間に含まれているかどうか
-            if not self.__inCandidateIntervals(time_offset):
-                continue
+        # 候補区間が空のときに使う 1 枚を、全フレームから等確率で選ぶ。
+        random_index = random.randrange(self.total_tiles)
+        best_rank: tuple[bool, float] | None = None
+        best_frame: NDArray[np.uint8] | None = None
+        count = 0
+        chapter = 0
+        ends = [*self.chapter_starts[1:], self.total_tiles]
+        tile_image = self.__createTileImage(chapter)
+        tiles_saved = True
+        for idx, frame in enumerate(frames):
+            local_index = idx - self.chapter_starts[chapter]
+            row, col = divmod(local_index, self.tile_cols)
+            count += 1
 
-            # タイル上の座標（ログ出力用）
-            row = idx // cols + 1
-            col = idx % cols + 1
+            # 顔検出が有効なら顔ありを優先し、同点なら従来どおり先に取得した画像を採用する。
+            if self.__inCandidateIntervals(idx * self.tile_interval_sec):
+                score, found_face = self.__computeImageScore(frame, face_cascade, auxiliary_face_cascade, row + 1, col + 1)
+                rank = (self.face_detection_mode is not None and found_face, score)
+                if best_rank is None or rank > best_rank:
+                    best_rank = rank
+                    best_frame = frame
+            elif best_rank is None and idx == random_index:
+                best_frame = frame
 
-            # スコアを計算
-            frame_bgr = bgr_frames[idx]
-            score, found_face = self.__computeImageScore(frame_bgr, face_cascade, auxiliary_face_cascade, row, col)
-            scored_frames.append((idx, score, found_face))
+            self.__placeTileFrame(tile_image, local_index, frame)
+            if count == ends[chapter]:
+                if not self.__saveTileImage(tile_image, chapter):
+                    tiles_saved = False
+                if count < self.total_tiles:
+                    del tile_image
+                    chapter += 1
+                    tile_image = self.__createTileImage(chapter)
 
-        # 最良フレームのインデックスを特定
-        best_frame_index: int | None = None
-        if scored_frames:
-            # 顔ありフレームだけ抜き出す
-            face_frames = [(idx, sc, True) for (idx, sc, f) in scored_frames if f]
-
-            if self.face_detection_mode is not None and face_frames:
-                # 顔ありのみから最大スコアを選ぶ
-                best_idx, _, _ = max(face_frames, key=lambda x: x[1])
-                best_row = best_idx // cols + 1
-                best_col = best_idx % cols + 1
-                logging.debug(f'Best frame selected. (face found / row:{best_row}, col:{best_col})')
-                best_frame_index = best_idx
-            else:
-                # 顔検出無し or 一つも顔が見つからなかった場合
-                best_idx, _, _ = max(scored_frames, key=lambda x: x[1])
-                best_row = best_idx // cols + 1
-                best_col = best_idx % cols + 1
-                logging.debug(f'Best frame selected. (face not found / row:{best_row}, col:{best_col})')
-                best_frame_index = best_idx
-        else:
-            # 候補区間内のフレームが1枚もない場合
-            logging.warning(f'{self.file_path}: No frames found in candidate intervals.')
-
-        logging.info(f'{self.file_path}: Frame scoring completed. ({time.time() - start_time_scoring:.2f} sec)')
-        return best_frame_index
+        if count != self.total_tiles:
+            return None, False
+        if best_rank is None:
+            logging.warning(f'{self.file_path}: No frames found in candidate intervals. Selected a random frame.')
+        return best_frame, tiles_saved
 
 
     def __saveRepresentativeThumbnail(self, img_bgr: NDArray[np.uint8]) -> bool:
@@ -1375,51 +1537,22 @@ class ThumbnailGenerator:
             return False
 
 
-    def __generateAndSaveTileImage(
-        self,
-        bgr_frames: list[NDArray[np.uint8]],
-        tile_rows: int,
-    ) -> bool:
+    def __saveTileImage(self, tile_image: TilePlanes, chapter: int) -> bool:
         """
-        BGR フレームからタイル画像を生成し、WebP として保存する
-        フレームは SCORING_SCALE で抽出されているため、TILE_SCALE にリサイズしてからタイル化する
-        (SCORING_SCALE == TILE_SCALE の場合はリサイズ不要)
-
         Args:
-            bgr_frames (list[NDArray[np.uint8]]): BGR フレームのリスト (SCORING_SCALE)
-            tile_rows (int): タイルの行数
+            tile_image: 配置済みのシークバー用 YUV420P 画像
+            chapter: 0 から始まる章番号
 
         Returns:
-            bool: 成功時は True、失敗時は False
+            bool: WebP の保存に成功した場合は True
         """
 
         try:
-            tile_width, tile_height = self.TILE_SCALE
-            scoring_width, scoring_height = self.SCORING_SCALE
-
-            # 最終行の余白を黒で初期化し、行ごとの中間画像を作らずに最終位置へ直接転送する。
-            # 代表画像は保存済みなので、転送を終えたフレームから順に解放する。
-            tile_image = np.zeros((tile_height * tile_rows, tile_width * self.tile_cols, 3), dtype=np.uint8)
-            while bgr_frames:
-                frame = bgr_frames.pop()
-                row, col = divmod(len(bgr_frames), self.tile_cols)
-                if (tile_width, tile_height) != (scoring_width, scoring_height):
-                    # 縮小前ローパス、LANCZOS4 縮小、クロマモアレ抑制、Yアンシャープを組み合わせる。
-                    frame = self.downscaleWithAntiMoire(frame, tile_width, tile_height)
-                y, x = row * tile_height, col * tile_width
-                tile_image[y:y + tile_height, x:x + tile_width] = frame
-                del frame
-
-            # タイル画像のエンコードが完了してから公開する。
-            temporary_path = pathlib.Path(str(self.seekbar_thumbnails_tile_path)).with_suffix('.pending.webp')
-            if not self.__encodeTileImageToWebP(tile_image, temporary_path, str(self.file_path)):
-                return False
-            temporary_path.replace(self.seekbar_thumbnails_tile_path)
-
-            return True
+            temporary_path = pathlib.Path(self.tilePath(self.file_hash, chapter)).with_suffix('.pending.webp')
+            return self.__encodeTileImageToWebP(tile_image, temporary_path, str(self.file_path))
 
         except OSError as ex:
-            # ファイル・パイプの入出力失敗だけを扱い、タイル構築や OpenCV の不備は例外で伝える
+            # ファイルの入出力失敗だけを扱い、タイル構築や OpenCV の不備は例外で伝える
             logging.error(f'{self.file_path}: Error in tile image generation and saving:', exc_info=ex)
             return False
 
@@ -1541,70 +1674,81 @@ class ThumbnailGenerator:
 
     def __encodeTileImageToWebP(
         self,
-        tile_image: NDArray[np.uint8],
+        tile_image: TilePlanes,
         output_path: pathlib.Path,
         log_prefix: str,
     ) -> bool:
         """
-        タイル画像を WebP としてエンコードし、ファイルに保存する
+        タイル全体の複製を作らず、解析ワーカー内で libwebp に YUV プレーンを渡す。
 
         Args:
-            tile_image (NDArray[np.uint8]): タイル画像 (BGR)
-            output_path (pathlib.Path): 出力先のパス
-            log_prefix (str): ログに表示するファイルパスまたは識別子
+            tile_image: すべての候補を配置した YUV420P 画像
+            output_path: 出力先のパス
+            log_prefix: ログに表示するファイルパスまたは識別子
 
         Returns:
-            bool: 成功時は True、失敗時は False
+            bool: WebP への変換と保存が成功した場合は True
         """
 
-        # BGR のバッファを直接渡し、大きなタイル画像の PNG 圧縮・複製・再デコードを省く。
-        height, width = tile_image.shape[:2]
-        # 出力形式を -f webp で明示的に指定することで、.tmp などの拡張子でも正しく出力できる
-        preset = 'drawing' if self.face_detection_mode == 'Anime' else 'picture'
-        process = subprocess.Popen(
-            [
-                LIBRARY_PATH['FFmpeg'],
-                '-y',
-                '-nostdin',
-                '-threads', '1', '-filter_threads', '1',
-                '-f', 'rawvideo',
-                '-pixel_format', 'bgr24',
-                '-video_size', f'{width}x{height}',
-                '-i', 'pipe:0',
-                '-frames:v', '1',
-                '-codec:v', 'webp',
-                '-quality', str(ThumbnailGenerator.WEBP_QUALITY_TILE),
-                '-compression_level', str(ThumbnailGenerator.WEBP_COMPRESSION),
-                '-preset', preset,
-                '-threads', '1',
-                '-f', 'webp',
-                str(output_path),
-            ],
-            stdin = subprocess.PIPE,
-            stdout = subprocess.PIPE,
-            stderr = subprocess.PIPE,
-        )
+        # PyAV の wheel が同梱するライブラリを使用し、システムにインストールされた別バージョンと混在させない。
+        package = pathlib.Path(av.__file__).parent
+        if sys.platform == 'darwin':
+            library, = (package / '.dylibs').glob('libwebp.*.dylib')
+        else:
+            library, = (package.parent / 'av.libs').glob('libwebp-*')
+        webp = ctypes.CDLL(str(library))
+        webp.WebPConfigInitInternal.argtypes = [ctypes.POINTER(_WebPConfig), ctypes.c_int, ctypes.c_float, ctypes.c_int]
+        webp.WebPPictureInitInternal.argtypes = [ctypes.POINTER(_WebPPicture), ctypes.c_int]
+        webp.WebPEncode.argtypes = [ctypes.POINTER(_WebPConfig), ctypes.POINTER(_WebPPicture)]
+        webp.WebPMemoryWriterInit.argtypes = [ctypes.POINTER(_WebPMemoryWriter)]
+        webp.WebPMemoryWriterInit.restype = None
+        webp.WebPMemoryWriterClear.argtypes = [ctypes.POINTER(_WebPMemoryWriter)]
+        webp.WebPMemoryWriterClear.restype = None
+        config = _WebPConfig()
+        picture = _WebPPicture()
+        writer = _WebPMemoryWriter()
+        # 従来の FFmpeg 指定と同じ WEBP_PRESET_DRAWING / WEBP_PRESET_PICTURE と画質を使う。
+        preset = 3 if self.face_detection_mode == 'Anime' else 1
+        if not webp.WebPConfigInitInternal(
+            ctypes.byref(config),
+            preset,
+            ctypes.c_float(self.WEBP_QUALITY_TILE),
+            _WEBP_ENCODER_ABI_VERSION,
+        ):
+            raise RuntimeError('Incompatible libwebp encoder configuration ABI.')
+        if not webp.WebPPictureInitInternal(ctypes.byref(picture), _WEBP_ENCODER_ABI_VERSION):
+            raise RuntimeError('Incompatible libwebp picture ABI.')
 
-        # FFmpeg プロセスの実行とタイムアウト処理
+        # 全画面分の符号化トークンを保持する代わりに、統計の収集と符号化を分ける。
+        config.low_memory = 1
+        # VP8 の先頭パーティションは 512 KiB。大きな画像では 16×16 ブロックあたりの
+        # ヘッダー予算が 8 bit を下回るため、セグメント番号と 4×4 予測モードの記録を省く。
+        height, width = tile_image[0].shape
+        blocks = math.ceil(width / 16) * math.ceil(height / 16)
+        if blocks > 512 * 1024:
+            config.segments = 1
+            config.partition_limit = 100
+            config.partitions = 3
+
+        # YUV の所有権は NumPy 側に残し、エンコードが完了するまで 3 面の参照を保持する。
+        y, u, v = tile_image
+        picture.width = width
+        picture.height = height
+        picture.y, picture.u, picture.v = y.ctypes.data, u.ctypes.data, v.ctypes.data
+        picture.y_stride = y.strides[0]
+        picture.uv_stride = u.strides[0]
+        picture.writer = ctypes.cast(webp.WebPMemoryWrite, ctypes.c_void_p)
+        picture.custom_ptr = ctypes.addressof(writer)
+        webp.WebPMemoryWriterInit(ctypes.byref(writer))
         try:
-            _, stderr_data = process.communicate(
-                # CPython のバイナリパイプは連続したバイトバッファを直接書けるが、型定義は bytes に限定されている。
-                input = memoryview(tile_image).cast('B'),  # pyright: ignore[reportArgumentType]
-                timeout = ThumbnailGenerator.FFMPEG_TIMEOUT,
-            )
-        except subprocess.TimeoutExpired:
-            # タイムアウトが発生した場合、プロセスを強制終了してパイプをフラッシュ
-            process.kill()
-            process.communicate()
-            logging.error(f'{log_prefix}: FFmpeg tile image compression timed out after {ThumbnailGenerator.FFMPEG_TIMEOUT} seconds.')
-            return False
-
-        if process.returncode != 0:
-            error_message = stderr_data.decode('utf-8', errors='ignore')
-            logging.error(f'{log_prefix}: FFmpeg tile image compression failed with error: {error_message}')
-            return False
-
-        return True
+            if not webp.WebPEncode(ctypes.byref(config), ctypes.byref(picture)):
+                logging.error(f'{log_prefix}: WebP tile image compression failed. [error: {picture.error_code}]')
+                return False
+            with output_path.open('wb') as output:
+                output.write(memoryview((ctypes.c_ubyte * writer.size).from_address(writer.mem)))
+            return True
+        finally:
+            webp.WebPMemoryWriterClear(ctypes.byref(writer))
 
 
     async def __saveThumbnailInfoToDB(self) -> None:
@@ -1631,26 +1775,33 @@ class ThumbnailGenerator:
 
         # サムネイル情報を DB に保存する
         ## revision は下の UPDATE で今の値に1を足した値に置き換える (初回は 1 スタート)
-        thumbnail_info = schemas.ThumbnailInfo(
-            version = self.THUMBNAIL_INFO_VERSION,
-            representative = schemas.ThumbnailImageInfo(
-                format = 'WebP',
-                width = scoring_width,
-                height = scoring_height,
-                revision = 1,
-            ),
-            tile = schemas.ThumbnailTileInfo(
-                format = 'WebP',
-                image_width = self.tile_image_width,
-                image_height = self.tile_image_height,
-                tile_width = tile_width,
-                tile_height = tile_height,
-                total_tiles = self.total_tiles,
-                column_count = self.tile_cols,
-                row_count = self.tile_rows,
-                interval_sec = self.tile_interval_sec,
-            ),
+        representative = schemas.ThumbnailImageInfo(
+            format = 'WebP',
+            width = scoring_width,
+            height = scoring_height,
+            revision = 1,
         )
+        tile = schemas.ThumbnailTileInfo(
+            format = 'WebP',
+            image_width = self.tile_image_width,
+            image_height = self.tile_image_height,
+            tile_width = tile_width,
+            tile_height = tile_height,
+            total_tiles = self.total_tiles,
+            column_count = self.tile_cols,
+            row_count = self.tile_rows,
+            interval_sec = self.tile_interval_sec,
+        )
+        thumbnail_info: schemas.ThumbnailInfo
+        if self.thumbnail_mode == 'Chaptered':
+            thumbnail_info = schemas.ChapteredThumbnailInfo(
+                version = 2,
+                representative = representative,
+                tile = tile,
+                chapter_starts = self.chapter_starts,
+            )
+        else:
+            thumbnail_info = schemas.SingleThumbnailInfo(version=1, representative=representative, tile=tile)
         # 代表サムネイルを作り直したので、revision を今の値に1を足した値にして書き込む
         ## サムネイルの差し替え API と重なっても同じ番号を2回使わないよう、読み込んだ値でなく DB の上の今の値から進める
         ## 読み込んでから書き込むまでの間に RecordedScanTask がメタデータを保存し直していても巻き戻さないよう、サムネイル情報の列だけを書き込む
@@ -1665,12 +1816,18 @@ class ThumbnailGenerator:
             WHERE file_hash = ?
         """, [json.dumps(thumbnail_info, ensure_ascii=False), self.file_hash])
 
+        # 旧方式への切り替えや録画の短縮で不要になった末尾の章だけを片付ける。
+        previous = db_recorded_video.thumbnail_info
+        if previous is not None and previous['version'] == 2:
+            for chapter in range(len(self.chapter_starts), len(previous['chapter_starts'])):
+                await self.tilePath(self.file_hash, chapter).unlink(missing_ok=True)
+
 
     async def migrateFromLegacyTile(self) -> bool:
         """
         既存のサムネイルタイル画像を現在のレイアウトに合わせて再構成し、サムネイル情報を DB に保存する
 
-        thumbnail_info がない旧仕様 (480x270, 34列) のタイルを読み込み、現在の 480x270 レイアウトで再タイル化する
+        thumbnail_info がない旧仕様 (480x270, 34列) のタイルを読み込み、現在のレイアウトで再タイル化する
         処理は ProcessPoolExecutor で別プロセスで実行され、完了後に旧タイルをバックアップしてから新タイルに置換する
         このメソッドは RecordedScanTask から呼び出される
 
@@ -1771,7 +1928,7 @@ class ThumbnailGenerator:
     ) -> bool:
         """
         既存のタイル画像を読み込み、現在のレイアウトに合わせて再タイル化する
-        旧仕様 (480x270, 34列) で生成されたタイル画像を、同じ解像度を維持したまま thumbnail_info 対応形式へ変換する
+        旧仕様 (480x270, 34列) で生成されたタイル画像を、時間間隔を維持したまま thumbnail_info 対応形式へ変換する
         ProcessPoolExecutor で実行されるエントリーポイントなので、あえて prefix のアンダースコアは1つとしている
         (別プロセスで実行されるため、__ を付けるとマングリングにより正常に実行できない)
 
@@ -1816,7 +1973,7 @@ class ThumbnailGenerator:
             total_tiles = max_tiles
 
         # 旧タイルからフレームを切り出し、新しいサイズへリサイズ
-        resized_frames: list[NDArray[np.uint8]] = []
+        tile_image = self.__createTileImage(0)
         for idx in range(total_tiles):
             # タイルの位置 (行・列) を計算
             row = idx // legacy_cols
@@ -1831,26 +1988,9 @@ class ThumbnailGenerator:
             # 新しいサイズにリサイズ
             ## 縮小前ローパス、LANCZOS4 縮小、クロマモアレ抑制、Yアンシャープを組み合わせた高品質な縮小処理を適用
             resized_frame = self.downscaleWithAntiMoire(cast(NDArray[np.uint8], frame), new_width, new_height)
-            resized_frames.append(resized_frame)
-
-        # 新しい列数でタイル化
-        ## リサイズしたフレームを新しい列数で並べ直し、1枚のタイル画像を生成する
-        rows = []
-        tile_cols = self.tile_cols
-        tile_rows = self.tile_rows
-        for r in range(tile_rows):
-            # この行に含まれるフレームを取得
-            row_images = list(resized_frames[r * tile_cols: (r + 1) * tile_cols])
-            # 最終行が列数に満たない場合は黒画像で埋める
-            if len(row_images) < tile_cols:
-                black_image = np.zeros((new_height, new_width, 3), dtype=np.uint8)
-                while len(row_images) < tile_cols:
-                    row_images.append(black_image)
-            # 横方向に連結
-            row_concat = cv2.hconcat(row_images)
-            rows.append(row_concat)
-        # 全ての行を縦方向に連結してタイル画像を完成
-        tile_image = cast(NDArray[np.uint8], cv2.vconcat(rows))
+            self.__placeTileFrame(tile_image, idx, resized_frame)
+            del frame
+        del legacy_tile
 
         # WebP にエンコードして保存
         return self.__encodeTileImageToWebP(tile_image, output_tile_path, str(self.file_path))

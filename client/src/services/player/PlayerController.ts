@@ -9,6 +9,7 @@ import mpegts from 'mpegts.js';
 import { nextTick, watch } from 'vue';
 
 import APIClient from '@/services/APIClient';
+import { usesHonoLinkTransport } from '@/services/HonoLink';
 import OfflineVideos from '@/services/OfflineVideos';
 import CustomBufferController from '@/services/player/CustomBufferController';
 import LivePlaybackSession, { type ILivePlaybackSession } from '@/services/player/LivePlaybackSession';
@@ -498,6 +499,10 @@ class PlayerController {
         // HEVC 再生時だけ Worker を無効化し、未検証の Worker 経路へ入らないようにする。
         const is_hevc_video_supported_in_worker = false;
 
+        // HonoLink の Service Worker は fetch 元の clientId に DataChannel の要求を返す。
+        // 直結時は MSE とトランスマクサーの両方を接続を所有する Window で動かす。
+        const use_mpegts_worker = !usesHonoLinkTransport();
+
         // WebGL2 がサポートされていて、かつデバイスが自動デインタレースに対応していない場合は、
         // mpeg2toh264 で再生する際に YADIF Deinterlacer を有効にする
         // 万が一 decoder_deinterlace_probe_result がまだ取得できていない場合は、安全側に倒すために false が入る
@@ -956,7 +961,7 @@ class PlayerController {
                         quality: qualities,
                         defaultQuality: default_quality,
                         thumbnails: tile_info !== null ? {
-                            url: `${Utils.api_base_url}/videos/${player_store.recorded_program.id}/thumbnail/tiled`,
+                            url: Videos.getTileURL(player_store.recorded_program, 0),
                             interval: tile_info.interval_sec,
                             width: tile_info.tile_width,
                             height: tile_info.tile_height,
@@ -1159,13 +1164,13 @@ class PlayerController {
                 // mpegts.js
                 mpegts: {
                     config: {
-                        // Web Worker を有効にする
-                        enableWorker: true,
+                        // 通常の HTTP 配信では Web Worker を有効にする
+                        enableWorker: use_mpegts_worker,
                         // Media Source Extensions API 向けの Web Worker を有効にする
                         // メインスレッドから再生処理を分離することで、低スペック端末で DOM 描画の遅延が影響して映像再生が詰まる問題が解消される
                         // MSE in Worker が使えない環境では自動的に mpegts.js 側でフォールバックされるため、基本的に true を設定する
                         // ただし Windows 版 Microsoft Edge では MSE in Worker 有効時のみ H.265 / HEVC 再生が動作しないため、この場合のみ無効化する
-                        enableWorkerForMSE: (is_hevc_playback === true && is_hevc_video_supported_in_worker === false) ? false : true,
+                        enableWorkerForMSE: use_mpegts_worker && !(is_hevc_playback && !is_hevc_video_supported_in_worker),
                         // 再生開始まで 2048KB のバッファを貯める (?)
                         // あまり大きくしすぎてもどうも効果がないようだが、小さくしたり無効化すると特に Safari で不安定になる
                         enableStashBuffer: true,
@@ -1445,6 +1450,30 @@ class PlayerController {
         // 無効化しておかないと、PlayerController.setControlDisplayTimer() の処理と競合してしまう
         // 上書き元のコードは https://github.com/tsukumijima/DPlayer/blob/v1.30.2/src/ts/controller.ts#L397-L405 にある
         this.player.controller.setAutoHide = (time: number) => {};
+
+        // DPlayer にプレビューの位置決めを任せ、録画全体の時刻から章と章内のセルを選ぶ。
+        const thumbnails = this.player.controller.thumbnails;
+        const program = player_store.recorded_program;
+        const info = this.playback_mode === 'Video' ? program.recorded_video.thumbnail_info : null;
+        if (thumbnails !== null && info?.version === 2) {
+            const offline = player_store.is_offline_playback ? player_store.offline_video : null;
+            const move = thumbnails.move.bind(thumbnails);
+            let currentChapter = 0;
+            thumbnails.move = (position: number) => {
+                move(position);
+                const time = position / thumbnails.barWidth * program.recorded_video.duration;
+                const index = Math.floor(time / info.tile.interval_sec);
+                const {chapter, backgroundPosition, backgroundSize} = Videos.getTilePosition(info, index);
+                if (chapter !== currentChapter) {
+                    const url = offline === null ? Videos.getTileURL(program, chapter) :
+                        OfflineVideos.getAssetURL(offline, OfflineVideos.getTileName(chapter));
+                    thumbnails.player.template.barWrap.style.setProperty('--thumbnail-url', `url(${url})`);
+                    currentChapter = chapter;
+                }
+                thumbnails.container.style.backgroundSize = backgroundSize;
+                thumbnails.container.style.backgroundPosition = backgroundPosition;
+            };
+        }
 
         // ビデオ視聴時はシークバー上に CM 区間を視覚的に表示する
         if (this.playback_mode === 'Video') {

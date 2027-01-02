@@ -341,10 +341,18 @@ def GetPlaybackCompletionThreshold(duration: float, cm_sections: list[CMSection]
     # CM 未解析・未検出の録画は従来どおりファイル全体の 90% を完了位置とする。
     return max(duration, 0.0) * 0.9
 
-class ThumbnailInfo(TypedDict):
-    version: int
+type ThumbnailInfo = SingleThumbnailInfo | ChapteredThumbnailInfo
+
+class SingleThumbnailInfo(TypedDict):
+    version: Literal[1]
     representative: ThumbnailImageInfo
     tile: ThumbnailTileInfo
+
+class ChapteredThumbnailInfo(TypedDict):
+    version: Literal[2]
+    representative: ThumbnailImageInfo
+    tile: ThumbnailTileInfo
+    chapter_starts: list[int]
 
 class ThumbnailImageInfo(TypedDict):
     format: Literal['WebP']
@@ -588,17 +596,21 @@ class HonoLinkSettingsUpdate(HonoLinkSettings):
 
 
 class HonoLinkUpgrade(BaseModel):
-    public_key: Annotated[str, Field(pattern='^[A-Za-z0-9_-]{43}$')]
+    key_alg: Literal['ml-dsa-65'] = 'ml-dsa-65'
+    public_key: Annotated[str, Field(pattern='^[A-Za-z0-9_-]{2603}$')]
+    application_id: Literal['honorebi', 'honomitv-web'] = 'honorebi'
 
 
 class HonoLinkInvitation(BaseModel):
     pin: str
+    key_alg: Literal['ml-dsa-65'] = 'ml-dsa-65'
     public_key: str
 
 
 class HonoLinkClaim(BaseModel):
     pin: Annotated[str, Field(pattern='^[A-HJ-NP-Z2-9]{8}$')]
     session_id: int | None = None
+    application_id: Literal['honorebi', 'honomitv-web'] = 'honorebi'
 
 
 class HonoLinkAttempt(BaseModel):

@@ -11,7 +11,6 @@ from app import schemas
 from app.constants import JST
 from app.models.LoginSession import LoginSession
 from app.models.User import User
-from app.routers.RemoteControlRouter import HasLanAccess
 from app.routers.UsersRouter import GetCurrentAdminUser, GetCurrentUser
 from app.utils import HonoLink
 from app.utils.LoginSessions import TokenHash
@@ -73,35 +72,41 @@ async def HonoLinkUpgradeAPI(
     token: Annotated[str, Depends(type_token)],
     user: Annotated[User, Depends(GetCurrentUser)],
 ) -> schemas.HonoLinkInvitation:
-    """ログイン済みの宅内端末と公開鍵を交換し、同じログインに外出先からの接続を追加する。"""
+    """直接接続したログイン済みの端末と公開鍵を交換し、同じログインに外出先からの接続を追加する。"""
     RequireEnabled()
-    if not HasLanAccess(request):
+    # 別のサブネットからの直接接続も対象とし、HonoLink 経由の要求だけを区別する。
+    if 'x-honomitv-remote' in request.headers:
         raise HTTPException(status_code=403, detail='HONOLINK_LAN_REQUIRED')
     try:
-        HonoLink.Decode(body.public_key)
+        raw_key = HonoLink.Decode(body.public_key)
+        if len(raw_key) != HonoLink.PUBLIC_KEY_SIZE:
+            raise ValueError('key_size')
     except ValueError as ex:
         raise HTTPException(status_code=422, detail='Invalid device key') from ex
+    # ログイン後にプラグインを導入した端末も、現在のログインに限り直接連携できる。
     owner = TokenHash(token)
-    login = await LoginSession.get(user_id=user.id, token_hash=owner)
-    if not login.honolink_capable:
-        raise HTTPException(status_code=403, detail='HONOLINK_CAPABILITY_REQUIRED')
-    if login.honolink_binding:
-        raise HTTPException(status_code=409, detail='Already linked')
-    RequireEnabled()
-    if any(host.owner == owner and host.invitation is not None and host.status.state != 'failed'
-           for host in HonoLink.ATTEMPTS.values()):
-        raise HTTPException(status_code=409, detail='Upgrade already in progress')
-    host = HonoLink.Host(request.app, user.id, owner, login)
-    host.peer = body.public_key
-    host.invitation = asyncio.get_running_loop().create_future()
-    HonoLink.ATTEMPTS[host.status.id] = host
-    host.task = asyncio.create_task(host.run())
+    async with HonoLink.SETTINGS_LOCK:
+        RequireEnabled()
+        login = await LoginSession.get(user_id=user.id, token_hash=owner)
+        # 連携の確定と再試行を直列化し、このログインで待機中の招待だけを取り替える。
+        for pending in list(HonoLink.ATTEMPTS.values()):
+            if pending.owner == owner and pending.invitation is not None:
+                HonoLink.ATTEMPTS.pop(pending.status.id)
+                await pending.stop(False)
+
+        host = HonoLink.Host(request.app, user.id, owner, login)
+        if body.application_id == 'honomitv-web':
+            host.applet = 'honomitv-web-honomitv'
+        host.peer = body.public_key
+        host.invitation = asyncio.get_running_loop().create_future()
+        HonoLink.ATTEMPTS[host.status.id] = host
+        host.task = asyncio.create_task(host.run())
     try:
         pin = await asyncio.shield(host.invitation)
     except ConnectionError as ex:
         raise HTTPException(status_code=503, detail='HonoLink unavailable') from ex
     response.headers['Cache-Control'] = 'no-store'
-    return schemas.HonoLinkInvitation(pin=pin, public_key=host.public)
+    return schemas.HonoLinkInvitation(pin=pin, key_alg=HonoLink.KEY_ALG, public_key=host.public)
 
 
 @router.post('/honolink', status_code=201)
@@ -114,6 +119,8 @@ async def HonoLinkClaimAPI(
     """明示的に入力された外出先の PIN だけを HonoLink に送る。"""
     RequireEnabled()
     login = None
+    if body.application_id == 'honomitv-web' and body.session_id is not None:
+        raise HTTPException(status_code=422, detail='Browser pairing requires a new login')
     if body.session_id is not None:
         login = await LoginSession.filter(
             id=body.session_id, user_id=user.id, revoked=False, expires_at__gt=datetime.now(JST),
@@ -130,6 +137,8 @@ async def HonoLinkClaimAPI(
         raise HTTPException(status_code=429, detail='Too many pairing attempts', headers={'Retry-After': str(int(attempts[0] + 60 - now) + 1)})
     attempts.append(now)
     host = HonoLink.Host(request.app, user.id, TokenHash(token), login)
+    if body.application_id == 'honomitv-web':
+        host.applet = 'honomitv-web-honomitv'
     HonoLink.ATTEMPTS[host.status.id] = host
     host.task = asyncio.create_task(host.run(body.pin))
     return host.status
