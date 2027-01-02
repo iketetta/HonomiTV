@@ -317,6 +317,23 @@
                     <span class="ml-1">保存先フォルダを追加</span>
                 </v-btn>
             </div>
+            <div v-if="folderWarnings.size > 0" class="warning-banner mt-4" role="status">
+                <Icon icon="fluent:warning-16-filled" class="warning-banner__icon" />
+                <div class="warning-banner__text">
+                    <strong>次の保存先にアクセスできません</strong>
+                    <div v-for="[advice, paths] in folderWarnings" :key="advice">
+                        <ul class="my-2 pl-4">
+                            <li v-for="path in paths" :key="path">{{ path }}</li>
+                        </ul>
+                        <p>{{ advice }}</p>
+                    </div>
+                    <p>接続していなくても設定は保存できます。</p>
+                    <v-btn class="mt-3 px-3" height="40" variant="outlined" :loading="checkingFolders" @click="checkFolders()">
+                        <Icon icon="fluent:arrow-clockwise-16-filled" width="18px" height="18px" />
+                        <span class="ml-1">接続を再確認</span>
+                    </v-btn>
+                </div>
+            </div>
             <div class="settings__content-heading mt-6">
                 <Icon icon="fluent:alert-16-filled" width="22px" />
                 <span class="ml-2">通知</span>
@@ -712,17 +729,44 @@ const preferred_terrestrial_region_options = [
 // ユーザー情報を取得し、もし管理者権限であれば無効化を解除
 const is_disabled = ref(true);
 const user_store = useUserStore();
-user_store.fetchUser().then((user) => {
-    if (user && user.is_admin) {
-        is_disabled.value = false;
-    }
-});
 
 // サーバー設定を取得
 const server_settings = ref<IServerSettings>(structuredClone(IServerSettingsDefault));
-Settings.fetchServerSettings().then((settings) => {
+const folders = computed(() => [...server_settings.value.video.recorded_folders, ...server_settings.value.capture.upload_folders]);
+const warningsByFolder = ref<Record<string, string>>({});
+const checkingFolders = ref(false);
+const folderWarnings = computed(() => {
+    const groups = new Map<string, string[]>();
+    for (const [path, advice] of Object.entries(warningsByFolder.value)) {
+        if (folders.value.includes(path)) {
+            const paths = groups.get(advice) ?? [];
+            paths.push(path);
+            groups.set(advice, paths);
+        }
+    }
+    return groups;
+});
+let checkRequestID = 0;
+
+async function checkFolders() {
+    const requestID = ++checkRequestID;
+    checkingFolders.value = true;
+    const warnings = await Settings.fetchFolderWarnings(folders.value);
+    if (requestID === checkRequestID && !is_unmounted) {
+        checkingFolders.value = false;
+        if (warnings !== null) {
+            warningsByFolder.value = warnings;
+        }
+    }
+}
+
+Promise.all([user_store.fetchUser(), Settings.fetchServerSettings()]).then(([user, settings]) => {
     if (settings) {
         server_settings.value = settings;
+        if (user?.is_admin) {
+            is_disabled.value = false;
+            checkFolders();
+        }
     }
 });
 
@@ -755,6 +799,7 @@ async function updateServerSettings() {
     // エラー処理は Services 層で行われるため、ここではエラー処理は不要
     // 再起動するまでは設定データは反映されないため、再起動せずにページをリロードすると反映されてないように見える点に注意
     if (result === true) {
+        checkFolders();
         Message.success('サーバー設定を更新しました。\n変更を反映するためには、KonomiTV サーバーを再起動してください。');
     }
 }
@@ -1007,6 +1052,39 @@ async function testNotification() {
 
 </script>
 <style lang="scss" scoped>
+
+.warning-banner {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    padding: 12px 16px;
+    border-radius: 6px;
+    background-color: rgb(var(--v-theme-warning-darken-3), 0.5);
+    color: rgb(var(--v-theme-warning-lighten-1));
+
+    &__icon {
+        flex-shrink: 0;
+        width: 22px;
+        height: 22px;
+        color: rgb(var(--v-theme-warning));
+    }
+
+    &__text {
+        min-width: 0;
+        overflow-wrap: anywhere;
+        font-size: 13px;
+        font-weight: 500;
+        line-height: 1.65;
+
+        strong {
+            font-size: 14px;
+        }
+
+        p {
+            white-space: pre-line;
+        }
+    }
+}
 
 // 実行中のタスクの進み具合 (ボタンの上に出す)
 .task-progress {

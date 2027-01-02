@@ -12,7 +12,7 @@ from biim.mpeg2ts import ts
 from pydantic import BaseModel, field_validator
 from rich import print
 
-from app import logging, schemas
+from app import constants, logging, schemas
 from app.config import Config, LoadConfig
 from app.constants import JST, LIBRARY_PATH, PARTIALLY_RECORDED_TOLERANCE_SECONDS
 from app.metadata.MMTSInfoAnalyzer import MMTSInfoAnalyzer
@@ -602,7 +602,7 @@ class MetadataAnalyzer:
                 # 取得失敗時でも、FFprobe で再生に必要な映像・音声情報が取れていればファイル名と時刻から仮レコードを作成する。
                 ## 録画中の追っかけ再生では SDT/EIT がまだ読めないタイミングでも再生開始できることが重要なため、
                 ## ここでは DB 保存を止めず、下のフォールバック RecordedProgram 生成へ進める。
-                if (now - recorded_video.file_modified_at).total_seconds() < 30:
+                if (now - recorded_video.file_modified_at).total_seconds() < constants.RECORDING_COMPLETE_SECONDS:
                     logging.warning(
                         f'{self.recorded_file_path}: MPEG-TS SDT/EIT analysis failed. '
                         f'Creating fallback metadata for chase playback.'

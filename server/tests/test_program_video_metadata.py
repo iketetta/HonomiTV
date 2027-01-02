@@ -37,12 +37,13 @@ class ProgramVideoMetadataTest(unittest.IsolatedAsyncioTestCase):
                 is_subchannel=False, is_radiochannel=False, is_watchable=True,
             )
             start_at = int(datetime.now(JST).timestamp() * 1000)
-            # 9 は今回の失敗値。既知の値・未知の componentType・情報なしも後続に置く。
+            # 0x0F は未定義の値、0x09 は現行 ariblib で定義済みの HEVC。
             videos = [
-                {'streamContent': 9, 'componentType': 0xB3, 'type': 'H.265', 'resolution': '2160p'},
+                {'streamContent': 0x0F, 'componentType': 0xB3, 'type': 'H.265', 'resolution': '2160p'},
                 {'streamContent': 1, 'componentType': 0xB3, 'type': 'MPEG-2', 'resolution': '1080i'},
                 {'streamContent': 1, 'componentType': 0xFF, 'type': 'MPEG-2', 'resolution': '1080i'},
                 {'streamContent': None, 'componentType': None, 'type': 'H.265', 'resolution': '2160p'},
+                {'streamContent': 9, 'componentType': 0xB3, 'type': 'H.265', 'resolution': '1080i'},
             ]
             programs = [dict(
                 networkId=1, serviceId=1, eventId=index, name=f'Test {index}', description='Test',
@@ -63,7 +64,7 @@ class ProgramVideoMetadataTest(unittest.IsolatedAsyncioTestCase):
                 await Program.updateFromMirakurun()
                 error.assert_not_called()
             stored = await Program.all().order_by('event_id')
-            self.assertEqual(len(stored), 4)
+            self.assertEqual(len(stored), 5)
             self.assertEqual(stored[0].video_type, 'Unknown')
             self.assertEqual(stored[0].video_codec, 'H.265')
             self.assertEqual(stored[0].video_resolution, '2160p')
@@ -75,5 +76,7 @@ class ProgramVideoMetadataTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(stored[2].video_type, 'Unknown')
             self.assertEqual(stored[2].primary_audio_type, '')
             self.assertEqual(stored[3].video_type, 'Unknown')
+            self.assertIn('HEVC', stored[4].video_type or '')
+            self.assertEqual(stored[4].video_codec, 'H.265')
         finally:
             await Tortoise.close_connections()

@@ -6,6 +6,7 @@ from pathlib import Path
 import anyio
 import pytest
 
+from app import constants
 from app.metadata.RecordedScanTask import RecordedScanTask
 
 
@@ -75,4 +76,13 @@ async def SetScanSettings(
     if pending_interval is not None:
         patch.setattr(RecordedScanTask, 'PENDING_MOVE_CHECK_INTERVAL_SECONDS', pending_interval)
     if completion_interval is not None:
-        patch.setattr(RecordedScanTask, 'RECORDING_COMPLETE_SECONDS', completion_interval)
+        patch.setattr(constants, 'RECORDING_COMPLETE_SECONDS', completion_interval)
+
+async def RestartScan(folders: list[Path] | None = None, folder_interval: int | None = None) -> None:
+    """Restart monitoring inside the worker with temporary folder settings, or restore the original settings."""
+    scanner = RecordedScanTask()
+    await scanner.stop()
+    await SetScanSettings(folders=folders)
+    if folder_interval is not None:
+        patch.setattr(RecordedScanTask, 'FOLDER_CHECK_INTERVAL_SECONDS', folder_interval)
+    await scanner.start()

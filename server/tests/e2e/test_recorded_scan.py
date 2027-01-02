@@ -9,16 +9,18 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+import anyio
 import httpx2 as httpx
 import pytest_asyncio
 
+from app import constants
 from app.constants import JST, THUMBNAILS_DIR
 from app.metadata import BackgroundJobs
 from app.metadata.BackgroundWorker import background_worker
 from app.models.RecordedVideo import RecordedVideo
 from app.utils.GGuide import GetRecordedGGuideImagePath, SaveRecordedGGuideImages
 from tests.conftest import FAKE_MIRAKURUN, FIXTURES_DIR, RECORDED_FOLDER
-from tests.RecordingWorker import BlockWorker, ClearPending, SetScanSettings
+from tests.RecordingWorker import BlockWorker, ClearPending, RestartScan, SetScanSettings
 from tests.RecordingWorker import IsPending as IsPendingMove
 
 
@@ -593,3 +595,107 @@ async def test_recorded_folder_moved_outside__hides_records(client: httpx.AsyncC
 
     (moved_out_folder / recorded_path.name).unlink()
     moved_out_folder.rmdir()
+
+
+async def test_recorded_file_without_si__registered_after_copy(
+    client: httpx.AsyncClient,
+    recorded_folder: Path,
+) -> None:
+    """
+    放送の番組情報を含まない TS も、コピーが終われば一括スキャンなしでファイル名をタイトルにして登録される
+    """
+
+    await WaitForStartupScan(client)
+    # 放送の映像と音声だけを再多重化し、番組情報のない TS を生成する
+    source = FIXTURES_DIR / 'recorded' / 'terrestrial-tsreplace-h264.ts'
+    process = await asyncio.create_subprocess_exec(
+        constants.LIBRARY_PATH['FFmpeg'], '-v', 'error', '-i', str(source),
+        '-map', '0:v:0', '-map', '0:a:0', '-c', 'copy', '-f', 'mpegts', 'pipe:1',
+        stdout=asyncio.subprocess.PIPE,
+    )
+    data, _ = await process.communicate()
+    assert process.returncode == 0
+
+    path = recorded_folder / '変換済み.ts'
+    staging_path = anyio.Path(recorded_folder.parent / path.name)
+    await staging_path.write_bytes(data)
+    modified_at = datetime.now(tz=JST).timestamp() - constants.RECORDING_COMPLETE_SECONDS - 1
+    await asyncio.to_thread(os.utime, staging_path, (modified_at, modified_at))
+    await staging_path.rename(path)
+    program = await WaitUntil(lambda: GetRecordedProgramByPath(client, path))
+    assert program['title'] == '変換済み'
+    assert program['recorded_video']['status'] == 'Recorded'
+    assert program['recorded_video']['file_size'] == len(data)
+
+    async def HasThumbnail() -> bool:
+        """
+        Returns:
+            bool: コピー完了後にサムネイルが生成されたかどうか
+        """
+
+        response = await client.get(f'/api/videos/{program["id"]}')
+        return response.json()['recorded_video']['thumbnail_info'] is not None
+
+    await WaitUntil(HasThumbnail)
+    await anyio.Path(path).unlink()
+    await WaitUntil(lambda: IsRecordedProgramGone(client, path))
+
+
+async def test_recording_folder_reconnected__keeps_other_watchers_and_recording_id(
+    client: httpx.AsyncClient,
+    recorded_folder: Path,
+) -> None:
+    """
+    未接続のドライブがあってもほかの録画を検出し、再接続後は切断中に移動した録画の ID を引き継ぐ
+    """
+
+    await WaitForStartupScan(client)
+    external = recorded_folder.parent / 'external'
+    disconnected = recorded_folder.parent / 'disconnected'
+    try:
+        await background_worker.call(RestartScan, folders=[recorded_folder, external], folder_interval=1)
+        await asyncio.sleep(1)
+        recorded_at = datetime(2019, 9, 15, 20, 45, tzinfo=JST)
+        source = await asyncio.to_thread(PlaceRecording, 'terrestrial-psc-sidecar.mp4', recorded_folder, recorded_at)
+        original = await WaitUntil(lambda: GetRecordedProgramByPath(client, source))
+
+        async def GetThumbnailInfo() -> dict[str, Any] | None:
+            """
+            Returns:
+                dict[str, Any] | None: 移動前の録画番組 ID で取得したサムネイル情報
+            """
+
+            response = await client.get(f'/api/videos/{original["id"]}')
+            return response.json()['recorded_video']['thumbnail_info']
+
+        thumbnail = await WaitUntil(GetThumbnailInfo)
+        # 接続する前にコピーを終え、再接続時の走査でしか検出されない状態にする
+        await anyio.Path(disconnected).mkdir()
+        await anyio.Path(source).rename(disconnected / source.name)
+        await WaitUntil(lambda: IsRecordedProgramGone(client, source))
+        await RecordedVideo.filter(id=original['recorded_video']['id']).update(missing_since=recorded_at)
+        remaining = await asyncio.to_thread(PlaceRecording, 'terrestrial-tsreplace-h264.ts', recorded_folder, recorded_at)
+        await WaitUntil(lambda: GetRecordedProgramByPath(client, remaining))
+        await anyio.Path(external).mkdir()
+        await background_worker.call(BackgroundJobs.BatchScan)
+        assert await RecordedVideo.filter(id=original['recorded_video']['id'], status='Missing').exists()
+        await anyio.Path(external).rmdir()
+        await asyncio.sleep(2)
+        await anyio.Path(disconnected).rename(external)
+        destination = external / source.name
+        moved = await WaitUntil(lambda: GetRecordedProgramByPath(client, destination))
+        assert moved['id'] == original['id']
+
+        # ドライブを外して一括スキャンしても、接続し直せば同じ番組のまま再生できる
+        await anyio.Path(external).rename(disconnected)
+        await background_worker.call(BackgroundJobs.BatchScan)
+        await asyncio.sleep(2)
+        await anyio.Path(disconnected / source.name).rename(disconnected / 'renamed.mp4')
+        await anyio.Path(disconnected).rename(external)
+        restored = await WaitUntil(lambda: GetRecordedProgramByPath(client, external / 'renamed.mp4'))
+        assert restored['id'] == original['id']
+        assert await GetThumbnailInfo() == thumbnail
+        await anyio.Path(external / 'renamed.mp4').unlink()
+        await anyio.Path(remaining).unlink()
+    finally:
+        await background_worker.call(RestartScan)

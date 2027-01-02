@@ -28,7 +28,7 @@ from numpy.typing import NDArray
 from starlette.datastructures import Headers
 from tortoise import connections
 
-from app import logging, schemas
+from app import constants, logging, schemas
 from app.constants import JST, STATIC_DIR, THUMBNAILS_DIR
 from app.metadata import BackgroundJobs
 from app.metadata.BackgroundWorker import background_worker
@@ -1476,7 +1476,7 @@ async def VideoAPI(
         raise HTTPException(
             status_code = status.HTTP_503_SERVICE_UNAVAILABLE,
             detail = 'Recorded video file is still being updated. Please retry shortly.',
-            headers = {'Retry-After': str(RecordedScanTask.RECORDING_COMPLETE_SECONDS)},
+            headers = {'Retry-After': str(constants.RECORDING_COMPLETE_SECONDS)},
         ) from ex
     except RecordedFileMetadataRefreshError as ex:
         logging.error(

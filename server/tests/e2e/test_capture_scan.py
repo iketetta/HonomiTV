@@ -7,10 +7,13 @@ import tracemalloc
 from collections.abc import Callable
 from datetime import datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import httpx2 as httpx
 import pytest
 
+from app.config import Config
 from app.constants import JST
 from app.metadata.CaptureScanTask import CaptureScanTask, NormalizeCapturePath
 from app.models.Capture import Capture, CaptureFile
@@ -324,9 +327,93 @@ async def test_batch_scan__confirms_removed_files_outside_capture_folders(client
 
 
 # -------------------------------------------------------------------------------------
-# 監視している保存先の中で画像を別のフォルダへ移すフロー
-# (POST /api/captures → 保存先の画像の移動 → 保存先の監視) - 正常系
+# 保存先の再接続と画像の移動を監視するフロー
 # -------------------------------------------------------------------------------------
+
+
+async def test_watch__offline_capture_folder_reconnected(
+    client: httpx.AsyncClient,
+    admin_headers: dict[str, str],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    起動時に未接続の保存先が復帰したとき、接続前に保存されていた画像も自動的に登録される
+    """
+
+    root = tmp_path / 'external'
+    scanner = CaptureScanTask()
+    monkeypatch.setattr(Config().capture, 'upload_folders', [root])
+    monkeypatch.setattr(scanner, 'FOLDER_CHECK_INTERVAL_SECONDS', 1)
+    watcher = asyncio.create_task(scanner.watchFolders())
+    try:
+        await asyncio.sleep(1.5)
+        image = tmp_path / 'Capture_20260826-044039.jpg'
+        shutil.copyfile(FIXTURES_DIR / 'captures' / image.name, image)
+        root.mkdir()
+        image.rename(root / image.name)
+        async with asyncio.timeout(15):
+            while not (file := await CaptureFile.get_or_none(file_path=NormalizeCapturePath(root / image.name))):
+                await asyncio.sleep(0.2)
+        assert file.status == 'Available'
+    finally:
+        watcher.cancel()
+        await asyncio.gather(watcher, return_exceptions=True)
+    response = await client.request('DELETE', '/api/captures', json={'capture_ids': [file.capture_id]}, headers=admin_headers)
+    assert response.status_code == 200, response.text
+
+
+@pytest.mark.parametrize('polling_enabled', [False, True])
+async def test_watch__mount_network_drive_after_startup(
+    client: httpx.AsyncClient,
+    admin_headers: dict[str, str],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    polling_enabled: bool,
+) -> None:
+    """
+    起動後に NAS を接続したとき、接続時の画像は必ず取り込み、以後の画像は定期スキャンが有効なときだけ取り込む
+    """
+
+    root = tmp_path / 'captures'
+    root.mkdir()
+    drive = tmp_path / 'drive'
+    drive.mkdir()
+    first = 'Capture_20260826-044039.jpg'
+    second = 'Capture_20221003-224010.jpg'
+    shutil.copyfile(FIXTURES_DIR / 'captures' / first, drive / first)
+    scanner = CaptureScanTask()
+    monkeypatch.setattr(Config().capture, 'upload_folders', [root])
+    monkeypatch.setattr(Config().capture, 'upload_folders_polling_interval', 1 / 60 if polling_enabled else 0)
+    monkeypatch.setattr(scanner, 'FOLDER_CHECK_INTERVAL_SECONDS', 1)
+
+    with patch('app.metadata.CaptureScanTask.psutil') as system:
+        system.LINUX = True
+        system.disk_partitions.return_value = []
+        watcher = asyncio.create_task(scanner.watchFolders())
+        try:
+            await asyncio.sleep(1.5)
+            system.disk_partitions.return_value = [SimpleNamespace(mountpoint=str(root), fstype='cifs')]
+            root.rename(tmp_path / 'local')
+            drive.rename(root)
+            async with asyncio.timeout(15):
+                while not await CaptureFile.filter(file_path=str(root / first), status='Available').exists():
+                    await asyncio.sleep(0.2)
+            await WaitUntil(lambda: not scanner.scan_lock.locked())
+            shutil.copyfile(FIXTURES_DIR / 'captures' / second, root / second)
+            if polling_enabled:
+                async with asyncio.timeout(10):
+                    while not await CaptureFile.filter(file_path=str(root / second), status='Available').exists():
+                        await asyncio.sleep(0.2)
+            else:
+                await asyncio.sleep(2)
+                assert not await CaptureFile.filter(file_path=str(root / second)).exists()
+        finally:
+            watcher.cancel()
+            await asyncio.gather(watcher, return_exceptions=True)
+    ids = await CaptureFile.filter(file_path__in=[str(root / first), str(root / second)]).values_list('capture_id', flat=True)
+    response = await client.request('DELETE', '/api/captures', json={'capture_ids': ids}, headers=admin_headers)
+    assert response.status_code == 200, response.text
 
 
 async def test_watch__relinks_file_moved_within_capture_folder(client: httpx.AsyncClient, admin_headers: dict[str, str], capture_folder: Path) -> None:

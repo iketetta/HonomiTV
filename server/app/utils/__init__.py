@@ -180,15 +180,13 @@ def IsRunningAsWindowsService() -> bool:
     return hWnd == 0
 
 
-def ValidateFolderAccessible(folder: str, folder_label: str) -> None:
+def ValidateFolderAccessible(folder: str) -> None:
     """
     指定されたフォルダに、KonomiTV サーバーを実行しているアカウントからアクセスできるかを検証する
     アクセスが拒否されたフォルダや、LocalSystem で実行されている Windows サービスから見えないフォルダは、理由と対処方法を示すエラーにする
-    アクセスできるフォルダと、存在しないだけのフォルダは何もせずに終了する (存在するかどうかは呼び出し元で検証する)
 
     Args:
         folder (str): 検証するフォルダのパス
-        folder_label (str): エラーメッセージに表示するフォルダの種類 (「録画フォルダ」など)
 
     Raises:
         ValueError: フォルダにアクセスできない場合
@@ -221,11 +219,10 @@ def ValidateFolderAccessible(folder: str, folder_label: str) -> None:
             raise ctypes.WinError(ctypes.get_last_error())
         return bool(is_member.value)
 
-    # フォルダの情報を取得し、アクセスが拒否されたかどうかを判定する
-    ## Pydantic の DirectoryPath の検証が使う Path.is_dir() は、アクセスが拒否されると PermissionError を送出して 500 エラーや起動時のクラッシュになる
-    ## アクセスできるフォルダと、存在しないだけのフォルダは、ここでは何もせずに呼び出し元の検証に任せる
+    # フォルダの属性を取得できても、中のファイルを一覧できるとは限らない
     try:
-        Path(folder).stat()
+        with os.scandir(folder) as entries:
+            next(entries, None)
         return
     except PermissionError:
         is_access_denied = True
@@ -238,17 +235,14 @@ def ValidateFolderAccessible(folder: str, folder_label: str) -> None:
     is_network_folder = folder.startswith('\\\\') or (drive != '' and Path(drive + '\\').exists() is False)
     if (is_access_denied is True or is_network_folder is True) and IsRunningAsWindowsLocalSystem() is True:
         raise ValueError(
-            f'{folder_label} ({folder}) に、KonomiTV のサービスからアクセスできません。\n'
             'KonomiTV のサービスは LocalSystem アカウントで実行されているため、ネットワークドライブや NAS 上のフォルダにはアクセスできません。\n'
             'インストーラーの [サービスの実行アカウントを変更] から、実行アカウントを User に切り替えてください。'
         )
 
     # それ以外のアカウントでアクセスが拒否された場合は、フォルダの権限を見直してもらう
     if is_access_denied is True:
-        raise ValueError(
-            f'{folder_label} ({folder}) にアクセスする権限がありません。\n'
-            'KonomiTV を実行しているユーザーに、このフォルダを読み取る権限があるかを確認してください。'
-        )
+        raise ValueError('KonomiTV サーバーの実行ユーザーに、フォルダの読み取り権限があるかご確認ください。')
+    raise ValueError('パス、NAS の電源、外付け HDD の接続をご確認ください。')
 
 
 background_tasks: set[asyncio.Task[None]] = set()

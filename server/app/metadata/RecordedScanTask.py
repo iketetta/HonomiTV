@@ -7,6 +7,7 @@ import os
 import pathlib
 import re
 import weakref
+from collections import deque
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any, ClassVar, Literal, cast
@@ -17,8 +18,9 @@ from fastapi import HTTPException, status
 from tortoise import transactions
 from tortoise.exceptions import IntegrityError
 from watchfiles import Change, awatch
+from watchfiles._rust_notify import WatchfilesRustInternalError
 
-from app import logging, schemas
+from app import constants, logging, schemas
 from app.config import Config
 from app.constants import JST, PROCESS_POOL_CONTEXT, THUMBNAILS_DIR
 from app.metadata.BackgroundWorker import background_worker
@@ -65,6 +67,8 @@ class FileRecordingInfo:
     # 解析失敗後も完了確認に必要な追跡状態を保持し、processRecordedFile() は録画中の再解析を抑止する
     # __checkRecordingCompletion() が追跡状態を削除してから再解析を呼ぶことで、完了後の再試行は一度だけになる
     is_retry_analysis_after_completion: bool = False
+    # コピーの最後に更新日時がコピー元の値に戻っても、直前まで書き込みが続いていれば完了扱いにしない
+    last_size_changed_at: datetime | None = None
 
 
 @dataclass(slots=True)
@@ -125,9 +129,6 @@ class RecordedScanTask:
     # 録画中ファイルの更新イベントを間引く間隔 (ログ出力用) (秒)
     UPDATE_THROTTLE_SECONDS: ClassVar[int] = 30
 
-    # 録画完了と判断するまでの無更新時間 (秒)
-    RECORDING_COMPLETE_SECONDS: ClassVar[int] = 15
-
     # 録画中と判断する最大の経過時間 (秒)
     RECORDING_MAX_AGE_SECONDS: ClassVar[int] = 300  # 5分
 
@@ -166,6 +167,9 @@ class RecordedScanTask:
 
     # 付け替えを保留している録画ファイルの元のファイルを見回る間隔 (秒)
     PENDING_MOVE_CHECK_INTERVAL_SECONDS: ClassVar[int] = 60
+
+    # 録画フォルダの再接続を確認する間隔 (秒)
+    FOLDER_CHECK_INTERVAL_SECONDS: ClassVar[int] = 30
 
     # 既知のハッシュ衝突が発生しうる file_hash の集合
     KNOWN_COLLISION_FILE_HASHES: ClassVar[set[str]] = {
@@ -505,6 +509,8 @@ class RecordedScanTask:
                 self.runBatchScan(),
                 # 録画フォルダの監視を開始
                 self.watchRecordedFolders(),
+                # ドライブの切断で監視が中断しても、ほかの録画の完了確認を続ける
+                self.__checkRecordingCompletion(),
             )
         except asyncio.CancelledError:
             raise
@@ -618,15 +624,6 @@ class RecordedScanTask:
             # 旧 key_frames が残っている録画は、再生開始位置キャッシュへ変換して DB サイズを抑える
             await self.__migrateKeyFramesToSegmentMap()
 
-            # 現在登録されている全ての RecordedVideo レコードをキャッシュ
-            ## 重複削除処理で保持すると判断されたレコードのみを使う
-            existing_db_recorded_videos: dict[anyio.Path, RecordedVideoSummary] = {}
-            for video in videos_to_keep:
-                # 既存レコードのファイルパスもシンボリックリンクを解決して正規化する
-                canonical_path = await self.resolveRecordedPath(anyio.Path(video.file_path))
-                video.file_path = str(canonical_path)
-                existing_db_recorded_videos[anyio.Path(video.file_path)] = video
-
             # 新しく見つからなくなったファイルの割合を録画フォルダごとに判定するため、Missing でないレコードの件数を録画フォルダごとに数える
             ## 録画フォルダ自体がシンボリックリンクの場合もあるので、実体のパスでも照合する
             ## 録画の件数 × 録画フォルダの数だけ判定するため、Path の比較ではなく、os.path.normcase() でそろえた文字列の前方一致で判定する
@@ -654,6 +651,29 @@ class RecordedScanTask:
                         if file_path_key == folder_key or file_path_key.startswith(os.path.join(folder_key, '')):
                             return folder
                 return None
+
+            # 切断中の NAS へ録画の件数分アクセスしないよう、先に保存先だけを確認する
+            unavailable_folders: set[anyio.Path] = set()
+            for folder in self.recorded_folders:
+                try:
+                    if not await folder.is_dir():
+                        unavailable_folders.add(folder)
+                except OSError as ex:
+                    logging.warning(f'{folder}: Cannot access recording folder.', exc_info=ex)
+                    unavailable_folders.add(folder)
+
+            # 現在登録されている全ての RecordedVideo レコードをキャッシュ
+            ## 重複削除処理で保持すると判断されたレコードのみを使う
+            existing_db_recorded_videos: dict[anyio.Path, RecordedVideoSummary] = {}
+            for index, video in enumerate(videos_to_keep):
+                if index % 100 == 0:
+                    await asyncio.sleep(0)
+                if unavailable_folders and FindRecordedFolder(anyio.Path(video.file_path)) in unavailable_folders:
+                    continue
+                # 既存レコードのファイルパスもシンボリックリンクを解決して正規化する
+                canonical_path = await self.resolveRecordedPath(anyio.Path(video.file_path))
+                video.file_path = str(canonical_path)
+                existing_db_recorded_videos[anyio.Path(video.file_path)] = video
 
             ## すでに Missing のレコードを除いて数えるので、利用者が自分で大量に消した場合も、次の走査からは割合が下がる
             original_counts: dict[anyio.Path | None, int] = {}
@@ -683,6 +703,8 @@ class RecordedScanTask:
             found_counts: dict[anyio.Path, int] = {}  # 録画フォルダごとに見つかった録画ファイルの件数
             for folder in self.recorded_folders:
                 found_counts[folder] = 0
+                if folder in unavailable_folders:
+                    continue
                 async for file_path in folder.rglob('*'):
                     try:
                         # Mac の metadata ファイルをスキップ
@@ -734,7 +756,14 @@ class RecordedScanTask:
             # 見つからなかったファイルの、DB に保存されているパス (シンボリックリンクを解決する前のパスのことがある)
             ## Missing にするときにレコードをこのパスでも探せるよう、解決後のパスと組で持っておく
             stored_file_paths: dict[anyio.Path, anyio.Path] = {}
+            has_empty_folder = 0 in found_counts.values()
             for index, (file_path, existing_recorded_video_summary) in enumerate(existing_db_recorded_videos.items(), start=1):
+                if index % 50 == 0:
+                    # 既存レコードの走査がイベントループを占有し続けないよう適宜制御を返す
+                    await asyncio.sleep(0)
+                recorded_folder = FindRecordedFolder(file_path)
+                if recorded_folder is not None and found_counts[recorded_folder] == 0:
+                    continue
                 # ファイルの存在確認を非同期に行う
                 if not await self.isFileExists(file_path):
                     # 走査の途中で移動先のパスへ付け替えたレコードは、見つからなかったファイルに数えない
@@ -744,23 +773,22 @@ class RecordedScanTask:
                         continue
                     if await self.isFileExists(anyio.Path(str(current_file_paths[0]))):
                         continue
-                    missing_paths_by_folder.setdefault(FindRecordedFolder(file_path), []).append(file_path)
+                    missing_paths_by_folder.setdefault(recorded_folder, []).append(file_path)
                     stored_file_paths[file_path] = anyio.Path(str(current_file_paths[0]))
-                if index % 50 == 0:
-                    # 既存レコードの走査がイベントループを占有し続けないよう適宜制御を返す
-                    await asyncio.sleep(0)
-
             # 期限による削除を行ってよいかを、すべての録画フォルダの走査の結果から決める
             ## 録画フォルダ自体が見えないとき、録画フォルダに録画ファイルが1件も見えないとき (マウントが外れて空のフォルダが見えているときなど)、
             ## 新しく見つからなくなったファイルが2割を超えるときは、NAS のマウントが間に合っていないなど一時的に見えないだけの可能性が高い
             ## その録画フォルダへ移した録画をほかの録画フォルダから削除しないよう、すべての録画フォルダで削除を見送る
-            can_delete_expired = True
             for folder in self.recorded_folders:
-                if await folder.is_dir() is False:
-                    can_delete_expired = False
+                if folder in unavailable_folders:
+                    continue
+                try:
+                    if not await folder.is_dir():
+                        unavailable_folders.add(folder)
+                except OSError:
+                    unavailable_folders.add(folder)
+            can_delete_expired = not unavailable_folders and not has_empty_folder
             for recorded_folder, missing_paths in missing_paths_by_folder.items():
-                if recorded_folder is not None and found_counts[recorded_folder] == 0:
-                    can_delete_expired = False
                 newly_missing_count = 0
                 for file_path in missing_paths:
                     if existing_db_recorded_videos[file_path].status != 'Missing':
@@ -779,11 +807,8 @@ class RecordedScanTask:
             ## 録画フォルダ自体が見えないときと、録画フォルダに録画ファイルが1件も見えないときは、何も変えない
             ## マウントが間に合わず空のフォルダが見えているときに Missing にすると、マウントが済んでも次の一括スキャンまで録画が一覧から隠れたままになる
             for recorded_folder, missing_paths in missing_paths_by_folder.items():
-                if recorded_folder is not None and await recorded_folder.is_dir() is False:
+                if recorded_folder in unavailable_folders:
                     logging.warning(f'{recorded_folder}: Recorded folder is not accessible. Skipped updating records for non-existent files.')
-                    continue
-                if recorded_folder is not None and found_counts[recorded_folder] == 0:
-                    logging.warning(f'{recorded_folder}: No recorded files are found. Skipped updating records for non-existent files.')
                     continue
                 for file_path in missing_paths:
                     await self.__handleFileDeletion(file_path, stored_file_paths[file_path], can_delete=can_delete_expired)
@@ -962,7 +987,7 @@ class RecordedScanTask:
 
         # 更新直後のファイルを強制解析すると、外部トランスコードの一時出力を完成品として保存しかねない。
         ## 最終更新から録画完了判定と同じ時間が経過するまでは、呼び出し元へ再試行可能なエラーとして返す。
-        if (datetime.now(tz=JST) - file_modified_at).total_seconds() < self.RECORDING_COMPLETE_SECONDS:
+        if (datetime.now(tz=JST) - file_modified_at).total_seconds() < constants.RECORDING_COMPLETE_SECONDS:
             raise RecordedFileMetadataNotStableError(f'Recorded file is still being updated: {file_path}')
 
         # 詳細取得と HLS の複数リクエストが同時に来ても、ファイルパスごとに再解析タスクを 1 個だけ生成する。
@@ -1062,7 +1087,7 @@ class RecordedScanTask:
         ):
             return
 
-        if (datetime.now(tz=JST) - file_modified_at).total_seconds() < cls.RECORDING_COMPLETE_SECONDS:
+        if (datetime.now(tz=JST) - file_modified_at).total_seconds() < constants.RECORDING_COMPLETE_SECONDS:
             raise RecordedFileMetadataNotStableError(f'Recorded file changed before metadata refresh: {file_path}')
 
         # バックエンドまたはファイル監視が録画中と認識している場合は、古い mtime だけを根拠に完成品とみなさない。
@@ -1573,7 +1598,7 @@ class RecordedScanTask:
                     (
                         not force_update and
                         active_recording_file_paths.is_reliable is False and
-                        (now - file_modified_at).total_seconds() < self.RECORDING_COMPLETE_SECONDS
+                        (now - file_modified_at).total_seconds() < constants.RECORDING_COMPLETE_SECONDS
                     )
                 ):
                     # status を Recording に設定
@@ -1584,6 +1609,7 @@ class RecordedScanTask:
                         last_checked = now,
                         file_size = file_size,
                         mtime_continuous_start_at = file_modified_at,  # 初回は必ず mtime_continuous_start_at を設定
+                        last_size_changed_at = now if is_recording else None,
                     )
                     logging.debug(f'{file_path}: This file is recording or copying. (duration {recorded_program.recorded_video.duration:.1f}s >= {self.MINIMUM_RECORDING_SECONDS}s)')
                 else:
@@ -2533,13 +2559,11 @@ class RecordedScanTask:
 
         logging.info('Starting file system watch of recording folders.')
 
-        # Linux でネットワーク上のファイルシステムにある録画フォルダはポーリングで、それ以外の録画フォルダは OS の変更通知で分けて監視し、変更通知の低遅延を維持する
-        # ポーリング間隔は watchfiles の API に合わせて分から整数のミリ秒に変換する
-        # 小数の分も設定できるため、浮動小数点の誤差で間隔がずれないように丸める
-        native_watch_paths, polling_watch_paths = await self.__getRecordingWatchPaths()
-        if not native_watch_paths and not polling_watch_paths:
+        if not self.recorded_folders:
             logging.info('No recording folders to watch.')
             return
+        # ポーリング間隔は watchfiles の API に合わせて分から整数のミリ秒に変換する
+        # 小数の分も設定できるため、浮動小数点の誤差で間隔がずれないように丸める
         poll_delay_ms = round(self.config.video.recorded_folders_polling_interval * 60 * 1000)
 
         # スキャン対象から除外するフォルダ
@@ -2550,55 +2574,59 @@ class RecordedScanTask:
             if type(pattern) is str and pattern.strip() != ''
         ]
 
-        # 録画完了チェック用のタスク
-        completion_check_task = asyncio.create_task(self.__checkRecordingCompletion())
+        async def WatchRoot(folder: anyio.Path) -> None:
+            """
+            録画フォルダごとに監視を開始し、切断されたときはそのフォルダだけ再接続を待つ
 
+            Args:
+                folder (anyio.Path): 監視する録画フォルダ
+            """
+
+            resuming = False
+            while self._is_running:
+                try:
+                    # 起動時に空だったマウント先に NAS が接続されると、監視方式も変わる
+                    identity = await folder.stat()
+                    await self.__watchRecordingPaths(
+                        folder, exclude_scan_paths, identity, resuming,
+                        force_polling=await self.__getPollingMode(folder), poll_delay_ms=poll_delay_ms,
+                    )
+                except* (OSError, WatchfilesRustInternalError) as errors:
+                    if not resuming:
+                        logging.warning(f'{folder}: Recording folder unavailable. Retrying. ({errors.exceptions[0]})')
+                    await asyncio.sleep(self.FOLDER_CHECK_INTERVAL_SECONDS)
+                resuming = True
+
+        # awatch() は通知を待つ間も AnyIO のワーカースレッドを1つ使う
+        ## 保存先が多い環境で API やファイル操作が順番待ちにならないよう、監視中だけその分の枠を追加する
+        folders = set(self.recorded_folders)
+        limiter = anyio.to_thread.current_default_thread_limiter()
+        limiter.total_tokens += len(folders)
         try:
-            # グループごとに watchfiles を起動するが、録画完了チェックは全グループで1つだけ共有する
-            # TaskGroup により、停止時や監視エラー時は他の監視タスクもキャンセルして確実に回収する
             async with asyncio.TaskGroup() as watch_tasks:
-                if native_watch_paths:
-                    watch_tasks.create_task(self.__watchRecordingPaths(
-                        native_watch_paths, exclude_scan_paths, excluded_watch_paths=[],
-                        force_polling=None, poll_delay_ms=poll_delay_ms,
-                    ))
-                if polling_watch_paths:
-                    watch_tasks.create_task(self.__watchRecordingPaths(
-                        polling_watch_paths, exclude_scan_paths, excluded_watch_paths=native_watch_paths,
-                        force_polling=True, poll_delay_ms=poll_delay_ms,
-                    ))
-
-        except asyncio.CancelledError:
-            raise
-        except Exception as ex:
-            logging.error('Error in file system watch of recording folders:', exc_info=ex)
+                for folder in folders:
+                    watch_tasks.create_task(WatchRoot(folder))
         finally:
-            completion_check_task.cancel()
-            try:
-                await completion_check_task
-            except asyncio.CancelledError:
-                pass
+            limiter.total_tokens -= len(folders)
             logging.info('File system watch of recording folders has been stopped.')
 
 
-    async def __getRecordingWatchPaths(self) -> tuple[list[str], list[str]]:
+    async def __getPollingMode(self, folder: anyio.Path) -> bool | None:
         """
-        録画フォルダを、OS の変更通知で監視するグループと、Linux でネットワーク上のファイルシステム (NFS・SMB など) にあるためポーリングで監視するグループに分ける
+        録画フォルダの監視方法を判定する
 
         Args:
-            None
+            folder (anyio.Path): 監視する録画フォルダ
 
         Returns:
-            tuple[list[str], list[str]]: 通常監視のパス一覧とポーリング監視のパス一覧
+            bool | None: ポーリングが必要なら True、それ以外は watchfiles の既定の動作に任せるため None
         """
-
-        watch_paths = [str(path) for path in self.recorded_folders]
 
         # 環境変数の解釈は watchfiles に任せ、既存の明示的な有効化・無効化を上書きしない
         # Linux の NFS や SMB (CIFS) などのマウントでは、別のマシンからのファイルの変更が inotify に届かない
         # Windows は SMB 越しでも変更通知を利用できるため、ネットワーク上のファイルシステムの自動判定は Linux のみで行う
-        if os.getenv('WATCHFILES_FORCE_POLLING') or not psutil.LINUX or not watch_paths:
-            return watch_paths, []
+        if os.getenv('WATCHFILES_FORCE_POLLING') or not psutil.LINUX:
+            return None
 
         try:
             # Docker の /host-rootfs 以下などの bind mount も含め、現在のマウント名前空間で判定する
@@ -2606,57 +2634,46 @@ class RecordedScanTask:
             partitions = await anyio.to_thread.run_sync(psutil.disk_partitions, True)
         except OSError as ex:
             logging.warning('Failed to detect network filesystem recording folders; using default file system watch.', exc_info=ex)
-            return watch_paths, []
+            return None
 
         # 同じマウントポイントに複数のエントリがある場合は最後のエントリを採用する
         # 最も深いマウントポイントを優先し、ネットワーク上のファイルシステムの下にローカル FS がマウントされている場合も区別する
         mounted_filesystems = {anyio.Path(partition.mountpoint): partition.fstype for partition in partitions}
         mount_points = sorted(mounted_filesystems, key=lambda path: len(path.parts), reverse=True)
-        native_watch_paths: list[str] = []
-        polling_watch_paths: list[str] = []
-
-        for folder in self.recorded_folders:
-            try:
-                # シンボリックリンクで指定された録画フォルダも、実体のファイルシステムで判定する
-                resolved_folder = await folder.resolve()
-            except (OSError, RuntimeError) as ex:
-                logging.warning(f'{folder}: Failed to resolve recording folder; using default file system watch.', exc_info=ex)
-                native_watch_paths.append(str(folder))
-                continue
-
-            # 文字列の前方一致では /mnt/hdd0 と /mnt/hdd01 を混同するため、パス要素で比較する
-            mount_point = next((path for path in mount_points if resolved_folder.is_relative_to(path)), None)
-            is_network_filesystem = mount_point is not None and mounted_filesystems[mount_point].lower() in DriveIOLimiter.NETWORK_FILESYSTEMS
-            # 監視ルート自体がローカル FS でも、再帰的に監視するサブマウントがネットワーク上のファイルシステムならポーリングが必要
-            contains_network_submount = any(
-                filesystem.lower() in DriveIOLimiter.NETWORK_FILESYSTEMS and path.is_relative_to(resolved_folder)
-                for path, filesystem in mounted_filesystems.items()
-            )
-            if is_network_filesystem or contains_network_submount:
-                polling_watch_paths.append(str(folder))
-                logging.info(f'{folder}: Network filesystem detected; using polling for this recording folder.')
-            else:
-                native_watch_paths.append(str(folder))
-
-        return native_watch_paths, polling_watch_paths
+        # シンボリックリンクで指定された録画フォルダも、実体のファイルシステムで判定する
+        resolved_folder = await self.resolveRecordedPath(folder)
+        # 文字列の前方一致では /mnt/hdd0 と /mnt/hdd01 を混同するため、パス要素で比較する
+        mount_point = next((path for path in mount_points if resolved_folder.is_relative_to(path)), None)
+        is_network_filesystem = mount_point is not None and mounted_filesystems[mount_point].lower() in DriveIOLimiter.NETWORK_FILESYSTEMS
+        # 監視ルート自体がローカル FS でも、再帰的に監視するサブマウントがネットワーク上のファイルシステムならポーリングが必要
+        contains_network_submount = any(
+            filesystem.lower() in DriveIOLimiter.NETWORK_FILESYSTEMS and path.is_relative_to(resolved_folder)
+            for path, filesystem in mounted_filesystems.items()
+        )
+        if is_network_filesystem or contains_network_submount:
+            logging.info(f'{folder}: Network filesystem detected; using polling for this recording folder.')
+            return True
+        return None
 
 
     async def __watchRecordingPaths(
         self,
-        watch_paths: list[str],
+        folder: anyio.Path,
         exclude_scan_paths: list[str],
+        identity: os.stat_result,
+        resuming: bool,
         *,
-        excluded_watch_paths: list[str],
         force_polling: bool | None,
         poll_delay_ms: int,
     ) -> None:
         """
-        同じ監視方式の録画フォルダを監視し、追加・変更・削除イベントを既存のファイル処理へ渡す
+        録画フォルダを監視し、追加・変更・削除イベントを既存のファイル処理へ渡す
 
         Args:
-            watch_paths (list[str]): 監視対象の録画フォルダ
+            folder (anyio.Path): 監視対象の録画フォルダ
             exclude_scan_paths (list[str]): 正規化済みの除外パターン
-            excluded_watch_paths (list[str]): 他の監視タスクが担当するルート。ポーリング側のみ通常監視ルートを指定する
+            identity (os.stat_result): 監視開始時の録画フォルダの情報
+            resuming (bool): 再接続後に監視を再開するかどうか
             force_polling (bool | None): Linux でネットワーク上のファイルシステムにあるフォルダは True、それ以外は None とし watchfiles の既定動作を維持する
             poll_delay_ms (int): ポーリング間隔（ミリ秒）。WATCHFILES_POLL_DELAY_MS があれば watchfiles が優先する
 
@@ -2666,24 +2683,42 @@ class RecordedScanTask:
 
         # ポーリングで監視するネットワーク上の親ルートとローカル子マウントが重複しても、子マウントのイベントは通常監視だけが処理する
         # 監視ルートは元パスとリンク解決後の両方を保持し、解決失敗時も元パスによる除外を維持する
-        excluded_paths = {anyio.Path(path) for path in excluded_watch_paths}
+        excluded_paths = {path for path in self.recorded_folders if path != folder and path.is_relative_to(folder)}
         for path in list(excluded_paths):
             excluded_paths.add(await self.resolveRecordedPath(path))
 
         # どちらの監視方式でも同じイベント処理を使い、除外・リンク解決・録画状態管理の動作を揃える
+        loop = asyncio.get_running_loop()
+        next_check = loop.time() + self.FOLDER_CHECK_INTERVAL_SECONDS
         async for changes in awatch(
-            *watch_paths, recursive=True, force_polling=force_polling, poll_delay_ms=poll_delay_ms,
+            str(folder), recursive=True, force_polling=force_polling, poll_delay_ms=poll_delay_ms,
+            yield_on_timeout=True, rust_timeout=1000,
         ):
             if not self._is_running:
-                break
+                return
+
+            # マウントが外れても空のディレクトリが残るため、パスの存在だけでは再接続を判別できない
+            # 保存先自体が切り替わった場合は、配下の削除通知を処理せずに監視をやり直す
+            if any(change == Change.deleted and anyio.Path(path) == folder for change, path in changes):
+                return
+            if loop.time() >= next_check or any(change == Change.deleted for change, _ in changes):
+                if not os.path.samestat(identity, await folder.stat()):
+                    return
+                next_check = loop.time() + self.FOLDER_CHECK_INTERVAL_SECONDS
+
+            # 監視を開始してから、切断中に追加・移動された録画をこのフォルダだけで確認する
+            if resuming:
+                logging.info(f'{folder}: Recording folder watcher resumed.')
+                changes.add((Change.added, str(folder)))
+                resuming = False
 
             # 変更があったファイルごとに処理
             ## 追加されたフォルダの配下のファイルは、処理の途中でこの一覧の末尾に加える
-            queued_changes: list[tuple[Change, str]] = list(changes)
+            queued_changes = deque(changes)
             while len(queued_changes) > 0:
                 if not self._is_running:
                     break
-                change_type, file_path_str = queued_changes.pop(0)
+                change_type, file_path_str = queued_changes.popleft()
 
                 file_path = anyio.Path(file_path_str)
                 # パス要素でルート自身と配下を除外し、似た名前の隣接フォルダは除外しない
@@ -2715,7 +2750,7 @@ class RecordedScanTask:
                 ## 新しく作ったフォルダにすぐファイルを置いたときも、フォルダの監視が始まる前のファイルの通知は届かない
                 ## ポーリングの監視では配下のファイルの通知も届くので、フォルダの通知は読み飛ばす
                 if await canonical_path.is_dir():
-                    if change_type == Change.added and force_polling is not True:
+                    if change_type == Change.added and (force_polling is not True or file_path == folder):
                         try:
                             async for child_path in file_path.rglob('*'):
                                 if child_path.suffix.lower() in self.SCAN_TARGET_EXTENSIONS:
@@ -2785,6 +2820,7 @@ class RecordedScanTask:
 
                 # ファイルサイズが変化している場合は継続更新判定をリセット
                 if file_size != last_size:
+                    recording_info.last_size_changed_at = now
                     mtime_continuous_start_at = None
                     if not throttle_event:
                         logging.debug(f'{file_path}: File size changed.')
@@ -2882,7 +2918,13 @@ class RecordedScanTask:
 
                 # 削除イベントのあとで同じパスにファイルが戻ってきていれば、消えていないので何もしない
                 ## 戻ってきたファイルは、追加イベントか次の一括スキャンで処理される
-                if await self.isFileExists(file_path):
+                try:
+                    await file_path.stat()
+                    return
+                except FileNotFoundError:
+                    pass
+                except OSError as ex:
+                    logging.warning(f'{file_path}: Cannot verify file removal.', exc_info=ex)
                     return
 
                 # 削除されたファイルのレコードを取得する
@@ -2959,7 +3001,7 @@ class RecordedScanTask:
     async def __checkRecordingCompletion(self) -> None:
         """
         録画 (またはファイルコピー) の完了状態を定期的にチェックする
-        - 30秒間ファイルの更新がない場合に録画完了 (またはファイルコピー完了) と判断
+        - 更新日時とファイルサイズが一定時間変わらなければ録画完了 (またはファイルコピー完了) と判断
         - 完了したファイルは再度メタデータを解析して DB に保存
         """
 
@@ -2969,7 +3011,7 @@ class RecordedScanTask:
                 completed_files: list[anyio.Path] = []
 
                 # 録画中ファイルをチェック
-                for file_path, recording_info in self._recording_files.items():
+                for file_path, recording_info in list(self._recording_files.items()):
                     try:
                         # ファイルの現在の状態を取得
                         stat = await file_path.stat()
@@ -2982,11 +3024,12 @@ class RecordedScanTask:
                         if current_size != recording_info.file_size:
                             recording_info.file_size = current_size
                             recording_info.last_modified = current_modified
+                            recording_info.last_size_changed_at = now
                             continue
 
                         # RECORDING_COMPLETE_SECONDS 秒以上更新がなく、かつファイルサイズが変化していない場合は録画完了と判断
-                        if ((now - current_modified).total_seconds() >= self.RECORDING_COMPLETE_SECONDS and
-                            current_size == recording_info.file_size):
+                        last_update = max(current_modified, recording_info.last_size_changed_at or current_modified)
+                        if (now - last_update).total_seconds() >= constants.RECORDING_COMPLETE_SECONDS:
                             completed_files.append(file_path)
                     except FileNotFoundError:
                         # ファイルが削除された場合は記録から削除

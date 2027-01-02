@@ -29,6 +29,9 @@ JST = ZoneInfo('Asia/Tokyo')
 ## 番組本編が欠けていなくても録画開始・終了時刻の比較に現れるため、部分録画とは扱わない
 PARTIALLY_RECORDED_TOLERANCE_SECONDS = 5.0
 
+# 録画やコピーが完了したと判断するまでの無更新時間 (秒)
+RECORDING_COMPLETE_SECONDS = 15
+
 # ベースディレクトリ
 BASE_DIR = Path(__file__).resolve().parent.parent
 

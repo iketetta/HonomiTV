@@ -12,7 +12,7 @@ from fastapi.responses import Response, StreamingResponse
 from sse_starlette.sse import EventSourceResponse
 from starlette.background import BackgroundTask
 
-from app import logging
+from app import constants, logging
 from app.constants import QUALITY
 from app.metadata.RecordedAnalysisScheduler import RecordedAnalysisScheduler
 from app.metadata.RecordedScanTask import (
@@ -67,7 +67,7 @@ async def ValidateVideoID(video_id: Annotated[int, Path(description='録画番�
         raise HTTPException(
             status_code = status.HTTP_503_SERVICE_UNAVAILABLE,
             detail = 'Recorded video file is still being updated. Please retry shortly.',
-            headers = {'Retry-After': str(RecordedScanTask.RECORDING_COMPLETE_SECONDS)},
+            headers = {'Retry-After': str(constants.RECORDING_COMPLETE_SECONDS)},
         ) from ex
     except RecordedFileMetadataRefreshError as ex:
         logging.error(

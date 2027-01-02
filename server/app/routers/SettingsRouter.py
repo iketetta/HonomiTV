@@ -1,15 +1,17 @@
 
 import asyncio
 import weakref
+from pathlib import Path as FilePath
 from typing import Annotated
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Path, status
 from pydantic import Field
 
 from app import logging, schemas
-from app.config import ClientSettings, Config, SaveConfig, ServerSettings
+from app.config import ClientSettings, Config, SaveConfig, ServerSettings, ValidateStorageFolder
 from app.models.User import User
 from app.routers.UsersRouter import GetCurrentAdminUser, GetCurrentUser
+from app.utils import ValidateFolderAccessible
 from app.utils.BangumiPlaybackSync import SyncHistoryPlaybackProgress
 from app.WatchedHistory import MergeWatchedHistory, ResolveLiveWatchedHistory
 
@@ -282,3 +284,26 @@ async def ServerSettingsUpdateAPI(
 
     # バリデーションが完了したサーバー設定を config.yaml に保存する
     SaveConfig(server_settings)
+
+
+@router.post(
+    '/server/folder-warnings',
+    summary = '保存先フォルダのアクセス確認 API',
+    response_description = 'アクセスできないフォルダのパスと対処方法。',
+)
+def ServerFolderWarningsAPI(
+    folders: Annotated[list[str], Body(description='確認する保存先フォルダの絶対パス。')],
+    current_user: Annotated[User, Depends(GetCurrentAdminUser)],
+) -> dict[str, str]:
+    """
+    サーバーの実行アカウントで録画やキャプチャの保存先を読み取れるか確認する。管理者のみ利用できる。
+    """
+
+    warnings: dict[str, str] = {}
+    for folder in dict.fromkeys(folders):
+        try:
+            ValidateStorageFolder(FilePath(folder))
+            ValidateFolderAccessible(folder)
+        except ValueError as ex:
+            warnings[folder] = str(ex)
+    return warnings

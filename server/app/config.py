@@ -13,8 +13,8 @@ import psutil
 import ruamel.yaml
 import ruamel.yaml.scalarstring
 from pydantic import (
+    AfterValidator,
     BaseModel,
-    DirectoryPath,
     Field,
     FilePath,
     PositiveFloat,
@@ -406,8 +406,28 @@ class _ServerSettingsTV(BaseModel):
     max_alive_time: PositiveInt = 10
     debug_mode_ts_path: FilePath | None = None
 
+def ValidateStorageFolder(folder: Path) -> Path:
+    """
+    録画とキャプチャの保存先に指定できるパスかどうかを検証する
+
+    Args:
+        folder (Path): 保存先フォルダ
+
+    Returns:
+        Path: 検証済みの絶対パス
+    """
+
+    # NAS や外付け HDD の接続状態は起動後にも変わるため、アクセスできない保存先は設定画面で警告する
+    if not folder.is_absolute() or '\x00' in str(folder):
+        raise ValueError('保存先フォルダの絶対パスを指定してください。')
+    return folder
+
+
+StorageFolder = Annotated[Path, AfterValidator(ValidateStorageFolder)]
+
+
 class _ServerSettingsVideo(BaseModel):
-    recorded_folders: list[DirectoryPath] = []
+    recorded_folders: list[StorageFolder] = []
     exclude_scan_paths: list[str] = []
     enable_mmt_tlv_cm_analysis: bool = False
     thumbnail_mode: Literal['Chaptered', 'Legacy'] = 'Chaptered'
@@ -419,41 +439,11 @@ class _ServerSettingsVideo(BaseModel):
     enable_filename_based_channel_selection: bool = True
     recorded_folders_polling_interval: Annotated[float, Field(ge=0.1, strict=True, allow_inf_nan=False)] = 5.0
 
-    @field_validator('recorded_folders', mode='before')
-    def validate_recorded_folders(cls, recorded_folders: Any, info: ValidationInfo) -> Any:
-        # バリデーションをスキップする場合はここで終了
-        if type(info.context) is dict and info.context.get('bypass_validation') is True:
-            return recorded_folders
-        # 録画フォルダに KonomiTV サーバーからアクセスできるかを検証する
-        ## config.yaml から読み込んだ値は list のサブクラス (ruamel.yaml の CommentedSeq) のため、isinstance() で判定する
-        ## フォルダが存在するかどうかの検証は、DirectoryPath の検証に任せる
-        if isinstance(recorded_folders, list) is True:
-            # 循環参照を避けるために遅延インポート
-            from app.utils import ValidateFolderAccessible
-            for folder in cast(list[Any], recorded_folders):
-                if type(folder) is str:
-                    ValidateFolderAccessible(folder, '録画フォルダ')
-        return recorded_folders
 
 class _ServerSettingsCapture(BaseModel):
-    upload_folders: list[DirectoryPath] = []
+    upload_folders: list[StorageFolder] = []
     upload_folders_polling_interval: Annotated[float, Field(ge=0, strict=True, allow_inf_nan=False)] = 0.0
 
-    @field_validator('upload_folders', mode='before')
-    def validate_upload_folders(cls, upload_folders: Any, info: ValidationInfo) -> Any:
-        # バリデーションをスキップする場合はここで終了
-        if type(info.context) is dict and info.context.get('bypass_validation') is True:
-            return upload_folders
-        # キャプチャ画像の保存先フォルダに KonomiTV サーバーからアクセスできるかを検証する
-        ## config.yaml から読み込んだ値は list のサブクラス (ruamel.yaml の CommentedSeq) のため、isinstance() で判定する
-        ## フォルダが存在するかどうかの検証は、DirectoryPath の検証に任せる
-        if isinstance(upload_folders, list) is True:
-            # 循環参照を避けるために遅延インポート
-            from app.utils import ValidateFolderAccessible
-            for folder in cast(list[Any], upload_folders):
-                if type(folder) is str:
-                    ValidateFolderAccessible(folder, 'キャプチャ画像の保存先フォルダ')
-        return upload_folders
 
 class WatchUrlConfig(BaseModel):
     text: str
